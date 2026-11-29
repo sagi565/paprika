@@ -1442,16 +1442,6 @@ textarea {
   color: var(--bad-ink);
   font-size: 14px;
 }
-/* Grow asks for both before its card page: the terms, and consent to keep the card. */
-.card-checks {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.card-checks a {
-  color: var(--paprika-ink);
-  font-weight: 500;
-}
 .card-box-wrap {
   margin-top: 20px;
   display: flex;
@@ -2148,6 +2138,10 @@ label.btn.is-disabled {
 .solo-icon-muted {
   background: var(--ground-2);
   color: var(--muted);
+}
+.solo-action {
+  margin-top: 10px;
+  min-width: 220px;
 }
 
 /* ---------- Public terms page (/terms) ---------- */

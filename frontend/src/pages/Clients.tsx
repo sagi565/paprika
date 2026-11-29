@@ -5,6 +5,7 @@ import { CheckIcon, PlusIcon, PrinterIcon, SearchIcon, UploadIcon } from "../com
 import { Modal } from "../components/Modal";
 import { toast, toastError } from "../components/toast";
 import { formatPhone } from "../format";
+import { rememberCardFill, takeCardFill } from "../cardFill";
 
 const EMPTY: ClientInput = {
   name: "",
@@ -20,14 +21,12 @@ const EMPTY: ClientInput = {
   auto_whatsapp: true,
 };
 
-// Grow requires the customer's consent before a card is kept for future charges.
-const CONSENT_LABEL = "הגן אישר לשמור את פרטי האשראי שלו ב-Grow לחיובים עתידיים";
-
 const CSV_TEMPLATE = "﻿שם הגן,שם הגננת,טלפון,מייל,שם לחשבונית,ח.פ,כתובת,הערות\nגן לדוגמה,רונית,050-1234567,,,,,\n";
 
 /**
  * Creates Grow's card page and shows it in `tab` (opened by the caller during the click).
  * The card number and ID are typed only on Grow's page; they never pass through this site.
+ * Afterwards Grow sends the browser to /card-saved, which comes back to the app (see cardFill.ts).
  */
 async function startCardFill(c: Client, tab: Window | null): Promise<string | null> {
   const res = await api.saveCard(c.id);
@@ -36,6 +35,7 @@ async function startCardFill(c: Client, tab: Window | null): Promise<string | nu
     toast(`הכרטיס של ${c.name} נשמר`);
     return null;
   }
+  rememberCardFill(c);
   if (tab) {
     tab.opener = null;
     tab.location.href = res.url;
@@ -61,7 +61,6 @@ export function Clients() {
   // /clients?nocard=1 (from the home page) opens on the kindergartens that still need a card.
   const [params] = useSearchParams();
   const [onlyNoCard, setOnlyNoCard] = useState(() => params.get("nocard") === "1");
-  const [consentFor, setConsentFor] = useState<Client | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const noCardCount = list?.filter((c) => !c.has_card_token).length ?? 0;
   const shown = (list ?? []).filter((c) => !onlyNoCard || !c.has_card_token);
@@ -86,6 +85,11 @@ export function Clients() {
       clearTimeout(stop);
     };
   }, [waiting.size, load]);
+  // Back from Grow's card page (on a phone the app itself went there): wait for that card.
+  useEffect(() => {
+    const pending = takeCardFill();
+    if (pending) setWaiting((w) => new Set(w).add(pending.id));
+  }, []);
   useEffect(() => {
     if (!list || !waiting.size) return;
     const saved = list.filter((c) => waiting.has(c.id) && c.has_card_token);
@@ -264,7 +268,7 @@ export function Clients() {
                       className="btn btn-sm"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setConsentFor(c);
+                        fillCard(c);
                       }}
                     >
                       מילוי כרטיס
@@ -287,18 +291,6 @@ export function Clients() {
           onSaved={() => {
             setEditing(null);
             load();
-          }}
-        />
-      )}
-
-      {consentFor && (
-        <CardConsentModal
-          client={consentFor}
-          onClose={() => setConsentFor(null)}
-          onConfirm={() => {
-            const c = consentFor;
-            setConsentFor(null);
-            fillCard(c);
           }}
         />
       )}
@@ -342,8 +334,6 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
   const [hasCard, setHasCard] = useState(client?.has_card_token ?? false);
   const [cardUrl, setCardUrl] = useState<string | null>(null);
   const [cardBusy, setCardBusy] = useState(false);
-  const [consent, setConsent] = useState(false);
-  const [terms, setTerms] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const set = <K extends keyof ClientInput>(key: K, value: ClientInput[K]) => setForm((f) => ({ ...f, [key]: value }));
@@ -526,14 +516,12 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
                 type="button"
                 className="btn btn-sm btn-primary"
                 onClick={fillCard}
-                disabled={cardBusy || !consent || !terms}
-                title={consent && terms ? undefined : "קודם מסמנים את שני האישורים"}
+                disabled={cardBusy}
               >
                 {cardBusy ? "פותח את Grow…" : cardUrl ? "פתיחה מחדש" : "מילוי כרטיס"}
               </button>
             )}
           </div>
-          {!hasCard && <CardChecks terms={terms} consent={consent} onTerms={setTerms} onConsent={setConsent} />}
           {cardUrl && !hasCard && (
             <div className="card-link">
               <p className="sub">
@@ -552,69 +540,6 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
           </p>
         </div>
       )}
-    </Modal>
-  );
-}
-
-/** Grow requires, before the payment page: accepting the terms, and consent to keep the card. */
-function CardChecks({
-  terms,
-  consent,
-  onTerms,
-  onConsent,
-  autoFocus = false,
-}: {
-  terms: boolean;
-  consent: boolean;
-  onTerms: (v: boolean) => void;
-  onConsent: (v: boolean) => void;
-  autoFocus?: boolean;
-}) {
-  return (
-    <div className="card-checks">
-      <label className="check">
-        <input type="checkbox" checked={terms} onChange={(e) => onTerms(e.target.checked)} autoFocus={autoFocus} />
-        <span>
-          הגן קרא ואישר את{" "}
-          <a href="/terms" target="_blank" rel="noopener">
-            התקנון
-          </a>
-        </span>
-      </label>
-      <label className="check">
-        <input type="checkbox" checked={consent} onChange={(e) => onConsent(e.target.checked)} />
-        {CONSENT_LABEL}
-      </label>
-    </div>
-  );
-}
-
-/** Asks for the kindergarten's consent before opening Grow's card page from the list. */
-function CardConsentModal({ client, onClose, onConfirm }: { client: Client; onClose: () => void; onConfirm: () => void }) {
-  const [consent, setConsent] = useState(false);
-  const [terms, setTerms] = useState(false);
-  return (
-    <Modal
-      title={`מילוי כרטיס: ${client.name}`}
-      onClose={onClose}
-      footer={
-        <>
-          <span className="spacer" />
-          <button type="button" className="btn" onClick={onClose}>
-            ביטול
-          </button>
-          <button type="button" className="btn btn-primary" disabled={!consent || !terms} onClick={onConfirm}>
-            פתיחת הדף של Grow
-          </button>
-        </>
-      }
-    >
-      <div className="card-box-wrap">
-        <CardChecks terms={terms} consent={consent} onTerms={setTerms} onConsent={setConsent} autoFocus />
-        <p className="footnote">
-          הדף המאובטח של Grow ייפתח בלשונית חדשה. מספר הכרטיס ות.ז מוקלדים רק שם, ולא עוברים דרך האתר הזה.
-        </p>
-      </div>
     </Modal>
   );
 }

@@ -39,7 +39,7 @@ class Client(Base):
     auto_whatsapp: Mapped[bool] = mapped_column(default=True, server_default="true")
     # Grow card token. Never sent to the browser.
     grow_card_token: Mapped[str | None] = mapped_column(String(200))
-    # When the owner confirmed the kindergarten agreed to keep its card for future charges.
+    # When Grow's card page was last opened for this kindergarten (from the app).
     card_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Grow transaction of the card-save page (the one that is approved; asked for by Grow's review).
     grow_card_transaction_id: Mapped[str | None] = mapped_column(String(100))

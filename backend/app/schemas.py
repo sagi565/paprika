@@ -286,13 +286,6 @@ class WhatsAppLinkIn(BaseModel):
         return local
 
 
-class CardSaveIn(BaseModel):
-    # Grow requires the customer's consent to keep the card for future charges.
-    consent: bool = False
-    # ...and that the customer accepted the site's terms (/terms) before the payment page.
-    terms: bool = False
-
-
 class CardSaveOut(BaseModel):
     has_card_token: bool
     url: str | None = None
