@@ -97,7 +97,9 @@ Linked devices and can be removed there or with **ניתוק**.
 
 wacli's session (`session.db`) is copied into the database (`whatsapp_session`) after every
 run and written back on startup, so a redeploy doesn't unlink it. One wacli process runs at
-a time. Only a little chat history is kept on the server while linking (1 day, 200 messages).
+a time. Only a little chat history is kept on the server while linking (1 day, one message per
+chat, at most 5,000 messages / 20MB), and a new link starts without it. If that first sync stops
+early (for example at the cap) after the phone approved, the link is kept anyway.
 
 If the server restarts in the middle of a charge, that row becomes **נכשל** with a
 note to check Grow before charging again.
@@ -110,7 +112,7 @@ note to check Grow before charging again.
 | Step | Grow API |
 |---|---|
 | Save a card (once per kindergarten) | `createPaymentProcess` with `chargeType=3`, `saveCardToken=1`; opened after ticking the terms and card-consent boxes. Grow posts the token to `/api/grow/notify` (client id + HMAC in `cField1`/`cField2`). |
-| Approve | After the card-save notification, `approveTransaction` with the pageCode and the notification data. Only for the card save; token charges are never approved |
+| Approve | Never: Grow asked not to approve a token-only save (`chargeType=3`), and token charges are not approved either |
 | Monthly charge | `createTransactionWithToken`, `paymentType=2`, with only `transactionUniqueIdentifier` (kept across a retry after an unknown outcome, so Grow refuses to charge twice; on error 1010 the earlier attempt is looked up) |
 | Invoice | Grow posts `invoiceUrl` to `/api/grow/invoice-notify`; the PDF/image is turned into the PNG sent on WhatsApp |
 
