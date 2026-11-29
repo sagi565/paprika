@@ -187,6 +187,7 @@ def start_card_save(client_id: int, db: Session = Depends(get_db)):
     notification (routers/grow_webhook.py)."""
     client = _get_client(db, client_id)
     client.card_consent_at = datetime.now(timezone.utc)  # when the card page was last opened
+    client.card_error = None  # a new attempt: the old failure no longer applies
     db.commit()
     try:
         result = get_gateway().start_card_save(client.id, CustomerInfo.of(client))
@@ -205,5 +206,6 @@ def start_card_save(client_id: int, db: Session = Depends(get_db)):
 def remove_card(client_id: int, db: Session = Depends(get_db)):
     client = _get_client(db, client_id)
     client.grow_card_token = None
+    client.card_error = None
     db.commit()
     return CardSaveOut(has_card_token=False)

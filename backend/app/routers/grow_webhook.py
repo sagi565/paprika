@@ -15,10 +15,10 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy.orm import Session
 
 from ..config import settings
-from ..db import get_db
+from ..db import SessionLocal, get_db
 from ..models import Client, GrowInvoiceNotice
 from ..services import billing
-from ..services.grow import dump_raw, verify_card_signature
+from ..services.grow import ChargeFailed, dump_raw, get_gateway, verify_card_signature
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/grow", tags=["grow"])
@@ -86,31 +86,85 @@ def _redact(node):
     return node
 
 
+NO_TOKEN_ERROR = (
+    "דף הכרטיס הושלם ב-Grow, אבל Grow לא שלחו טוקן לשמירה (עסקה {transaction_id}). "
+    "צריך לבדוק מול Grow שבחשבון ובדף הזה מופעלת שמירת טוקן."
+)
+
+
 @router.post("/notify")
-async def grow_notify(request: Request, key: str = "", db: Session = Depends(get_db)):
+async def grow_notify(
+    request: Request, background: BackgroundTasks, key: str = "", db: Session = Depends(get_db)
+):
     """After the card-save page is filled in: store the card token on the client.
 
-    No approveTransaction: Grow says not to approve a token-only save (chargeType=3)."""
+    No approveTransaction: Grow says not to approve a token-only save (chargeType=3).
+    Grow's production notification has come without cardToken (the sandbox included it), so
+    then the token is looked up with getPaymentProcessInfo, and if Grow has none, the reason
+    is kept on the client (card_error) so the app stops waiting and says what happened."""
     _check_key(key)
     payload = await _read_payload(request)
     log.info("Grow notify: %s", _redact(payload))
 
-    if str(_find(payload, "status")) != "1":
-        return OK
-    token = _find(payload, "cardToken")
     client_id = str(_find(payload, "cField1") or "")
     signature = str(_find(payload, "cField2") or "")
-    if not (token and client_id.isdigit() and verify_card_signature(int(client_id), signature)):
-        log.warning("Grow notify ignored: no token or bad client signature")
+    if not (client_id.isdigit() and verify_card_signature(int(client_id), signature)):
+        log.warning("Grow notify ignored: bad client signature")
+        return OK
+    client = db.get(Client, int(client_id))
+    if client is None:
+        log.warning("Grow notify ignored: client %s does not exist", client_id)
+        return OK
+    if str(_find(payload, "status")) != "1":
         return OK
 
-    client = db.get(Client, int(client_id))
-    if client is not None:
-        client.grow_card_token = str(token)
-        client.grow_card_transaction_id = str(_find(payload, "transactionId") or "") or None
+    transaction_id = str(_find(payload, "transactionId") or "") or None
+    token = _find(payload, "cardToken")
+    if token:
+        _save_token(client, str(token), transaction_id)
         db.commit()
-        log.info("Saved Grow card token for client %s", client_id)
+        return OK
+
+    process_id = str(_find(payload, "processId") or "")
+    process_token = str(_find(payload, "processToken") or "")
+    if process_id and process_token:
+        # Answer Grow now; the lookup takes a Grow round trip.
+        background.add_task(_fetch_token, client.id, process_id, process_token, transaction_id)
+    else:
+        log.warning("Grow notify for client %s: no cardToken and no process to look it up", client_id)
+        client.card_error = NO_TOKEN_ERROR.format(transaction_id=transaction_id or "?")
+        db.commit()
     return OK
+
+
+def _save_token(client: Client, token: str, transaction_id: str | None) -> None:
+    client.grow_card_token = token
+    client.grow_card_transaction_id = transaction_id
+    client.card_error = None
+    log.info("Saved Grow card token for client %s", client.id)
+
+
+def _fetch_token(client_id: int, process_id: str, process_token: str, transaction_id: str | None) -> None:
+    """The notification had no cardToken: ask Grow for the process's transactions."""
+    try:
+        token = get_gateway().find_card_token(process_id, process_token)
+        error = None if token else NO_TOKEN_ERROR.format(transaction_id=transaction_id or "?")
+    except ChargeFailed as exc:
+        token, error = None, f"Grow לא מסרו את הטוקן של דף הכרטיס: {exc}"
+    except Exception:
+        log.exception("getPaymentProcessInfo failed for client %s", client_id)
+        token, error = None, "לא הצלחנו לברר מול Grow אם נשמר טוקן. אפשר לנסות שוב."
+    with SessionLocal() as db:
+        client = db.get(Client, client_id)
+        if client is None:
+            return
+        if token:
+            _save_token(client, token, transaction_id)
+            log.info("Card token for client %s came from getPaymentProcessInfo", client_id)
+        else:
+            log.warning("No card token for client %s (process %s): %s", client_id, process_id, error)
+            client.card_error = error
+        db.commit()
 
 
 def _invoice_items(node) -> Iterator[dict]:

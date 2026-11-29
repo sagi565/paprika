@@ -111,7 +111,7 @@ note to check Grow before charging again.
 
 | Step | Grow API |
 |---|---|
-| Save a card (once per kindergarten) | `createPaymentProcess` with `chargeType=3`, `saveCardToken=1`; Grow then sends the browser to `/card-saved`, which returns to the app. Grow posts the token to `/api/grow/notify` (client id + HMAC in `cField1`/`cField2`). |
+| Save a card (once per kindergarten) | `createPaymentProcess` with `chargeType=3`, `saveCardToken=1`; Grow then sends the browser to `/card-saved`, which returns to the app. Grow posts the token to `/api/grow/notify` (client id + HMAC in `cField1`/`cField2`). When that notification comes without `cardToken` (seen in production), the token is looked up with `getPaymentProcessInfo`, and if Grow has none the reason is kept on the client (`card_error`) and shown in the app. |
 | Approve | Never: Grow asked not to approve a token-only save (`chargeType=3`), and token charges are not approved either |
 | Monthly charge | `createTransactionWithToken`, `paymentType=2`, with only `transactionUniqueIdentifier` (kept across a retry after an unknown outcome, so Grow refuses to charge twice; on error 1010 the earlier attempt is looked up) |
 | Invoice | Grow posts `invoiceUrl` to `/api/grow/invoice-notify`; the PDF/image is turned into the PNG sent on WhatsApp |

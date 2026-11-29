@@ -1203,6 +1203,12 @@ textarea {
 .c-card {
   grid-area: card;
 }
+/* Why the last card page ended without a token, under the button. */
+.c-card .sub {
+  display: block;
+  margin-top: 4px;
+  max-width: 320px;
+}
 .name {
   font-weight: 600;
   font-size: 16px;

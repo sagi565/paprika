@@ -81,10 +81,13 @@ export function Clients() {
   }, []);
   useEffect(() => {
     if (!list || !waiting.size) return;
-    const saved = list.filter((c) => waiting.has(c.id) && c.has_card_token);
-    if (!saved.length) return;
-    saved.forEach((c) => toast(`הכרטיס של ${c.name} נשמר`));
-    setWaiting((w) => new Set([...w].filter((id) => !saved.some((c) => c.id === id))));
+    // Done waiting: the token arrived, or Grow's page ended without one (card_error says why).
+    const done = list.filter((c) => waiting.has(c.id) && (c.has_card_token || c.card_error));
+    if (!done.length) return;
+    done.forEach((c) =>
+      c.has_card_token ? toast(`הכרטיס של ${c.name} נשמר`) : toast(`הכרטיס של ${c.name} לא נשמר`, "error"),
+    );
+    setWaiting((w) => new Set([...w].filter((id) => !done.some((c) => c.id === id))));
   }, [list, waiting]);
 
   const fillCard = async (c: Client) => {
@@ -229,15 +232,18 @@ export function Clients() {
                       <span className="spinner" aria-hidden /> ממתין למילוי
                     </span>
                   ) : (
-                    <button
-                      className="btn btn-sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        fillCard(c);
-                      }}
-                    >
-                      מילוי כרטיס
-                    </button>
+                    <>
+                      <button
+                        className="btn btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          fillCard(c);
+                        }}
+                      >
+                        מילוי כרטיס
+                      </button>
+                      {c.card_error && <span className="sub tone-warn">{c.card_error}</span>}
+                    </>
                   )}
                 </span>
               </div>
@@ -267,6 +273,7 @@ export function Clients() {
 function ClientModal({ client, onClose, onSaved }: { client: Client | null; onClose: () => void; onSaved: () => void }) {
   const [form, setForm] = useState<ClientInput>(() => (client ? { ...EMPTY, ...pickInput(client) } : EMPTY));
   const [hasCard, setHasCard] = useState(client?.has_card_token ?? false);
+  const [cardError, setCardError] = useState(client?.card_error ?? null);
   const [cardUrl, setCardUrl] = useState<string | null>(null);
   const [cardBusy, setCardBusy] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -296,6 +303,7 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
     if (!client) return;
     const tab = window.open("", "_blank"); // inside the click, so it isn't blocked
     setCardBusy(true);
+    setCardError(null); // a new attempt
     try {
       const url = await startCardFill(client, tab);
       if (url) setCardUrl(url);
@@ -308,24 +316,30 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
     }
   };
 
-  // While Grow's page is open in another tab, notice when the card arrives.
+  // While Grow's page is open in another tab, notice when the card arrives, or when Grow's page
+  // ended without a token (card_error says why).
   useEffect(() => {
-    if (!client || !cardUrl || hasCard) return;
+    if (!client || !cardUrl || hasCard || cardError) return;
     const t = setInterval(async () => {
       const fresh = await api.client(client.id).catch(() => null);
       if (fresh?.has_card_token) {
         setHasCard(true);
         toast(`הכרטיס של ${client.name} נשמר`);
+      } else if (fresh?.card_error) {
+        setCardError(fresh.card_error);
+        setCardUrl(null);
+        toast(`הכרטיס של ${client.name} לא נשמר`, "error");
       }
     }, 4000);
     return () => clearInterval(t);
-  }, [client, cardUrl, hasCard]);
+  }, [client, cardUrl, hasCard, cardError]);
 
   const checkCard = async () => {
     if (!client) return;
     try {
       const fresh = await api.client(client.id);
       setHasCard(fresh.has_card_token);
+      setCardError(fresh.card_error);
       toast(fresh.has_card_token ? "הכרטיס נשמר" : "עוד לא נשמר כרטיס", fresh.has_card_token ? "ok" : "error");
     } catch (err) {
       toastError(err);
@@ -441,6 +455,7 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
               <p className="sub">
                 {hasCard ? "שמור. אפשר לחייב בלי להקליד פרטים." : "לא שמור. אי אפשר לחייב אוטומטית."}
               </p>
+              {!hasCard && cardError && <p className="sub tone-warn">{cardError}</p>}
             </div>
             {hasCard ? (
               <button type="button" className="btn btn-sm" onClick={removeCard}>

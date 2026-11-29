@@ -24,6 +24,8 @@ export interface ClientInput {
 export interface Client extends ClientInput {
   id: number;
   has_card_token: boolean;
+  /** The last Grow card page ended without a saved token: why (null when nothing went wrong). */
+  card_error: string | null;
   created_at: string;
 }
 

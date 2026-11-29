@@ -70,6 +70,7 @@ class ClientOut(ClientIn):
     id: int
     has_card_token: bool
     grow_card_transaction_id: str | None = None
+    card_error: str | None = None  # the last card page ended without a token: why
     created_at: datetime
 
 

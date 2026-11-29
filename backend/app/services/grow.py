@@ -114,6 +114,11 @@ class GrowGateway(ABC):
     def start_card_save(self, client_id: int, customer: CustomerInfo) -> CardSaveStart:
         """Begin saving a customer's card as a Grow token."""
 
+    @abstractmethod
+    def find_card_token(self, process_id: str, process_token: str) -> str | None:
+        """The card token of a finished card-save page (getPaymentProcessInfo), or None if
+        Grow has none for it. Used when Grow's notification arrives without the token."""
+
 
 # ---------- helpers ----------
 
@@ -303,6 +308,20 @@ class LiveGrowGateway(GrowGateway):
             raise ChargeFailed("Grow לא החזירו קישור לשמירת כרטיס")
         return CardSaveStart(url=data["url"])
 
+    def find_card_token(self, process_id: str, process_token: str) -> str | None:
+        # In production, Grow's card-save notification has arrived without cardToken (the
+        # sandbox sent it). getPaymentProcessInfo lists the process's transactions, each with
+        # its cardToken when Grow issued one (docs: "Response get payment process info").
+        data = self._post(
+            "getPaymentProcessInfo",
+            {"pageCode": settings.grow_page_code, "processId": process_id, "processToken": process_token},
+        )
+        for item in _dicts(data):
+            token = item.get("cardToken")
+            if token:
+                return str(token)
+        return None
+
 
 # ---------- mock ----------
 
@@ -337,6 +356,9 @@ class MockGrowGateway(GrowGateway):
 
     def start_card_save(self, client_id: int, customer: CustomerInfo) -> CardSaveStart:
         return CardSaveStart(token=f"mock-token-{uuid.uuid4().hex[:12]}")
+
+    def find_card_token(self, process_id: str, process_token: str) -> str | None:
+        return None  # the mock saves its token at once, so there is never a process to look up
 
 
 def get_gateway() -> GrowGateway:
