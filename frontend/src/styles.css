@@ -66,6 +66,11 @@
 * {
   box-sizing: border-box;
 }
+/* The app never scrolls sideways: a stray wide element is clipped, not scrolled to.
+   `clip` (unlike `hidden`) keeps the sticky top bar and the fixed sheets working. */
+#root {
+  overflow-x: clip;
+}
 
 html {
   scrollbar-color: #cdc4bb transparent;
@@ -991,7 +996,9 @@ textarea {
   outline: 0;
   background: transparent;
   color: var(--ink);
-  font-size: 15px;
+  /* 16px, never less: iPhones zoom the whole page in on a smaller input and leave it
+     zoomed (and cut off at the sides) after the keyboard closes. */
+  font-size: 16px;
 }
 .search input::placeholder {
   color: var(--muted);
@@ -1496,16 +1503,30 @@ textarea {
 }
 
 /* ---------- Modal ---------- */
+/* The page can't scroll under a dialog (Modal.tsx sets the class; nested dialogs share it). */
+html.has-modal,
+html.has-modal body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+/* The backdrop is sized to the visible part of the screen (Modal.tsx follows the keyboard). */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(36, 26, 21, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   z-index: 50;
-  animation: fade 0.18s ease-out;
+}
+/* The dim reaches far past the screen's edges: when a phone pans the page to show the keyboard,
+   the screen still ends on dimmed page, never on a bright strip. */
+.modal-dim {
+  position: fixed;
+  inset: -100vh 0;
+  background: rgba(36, 26, 21, 0.45);
+  touch-action: none;
+  transition: opacity 0.22s ease-out;
 }
 /* An opaque copy of the dimmed top edge, for phones to tint the status bar from (Modal.tsx). */
 .modal-tint {
@@ -1517,6 +1538,7 @@ textarea {
   pointer-events: none;
 }
 .modal {
+  position: relative;
   background: var(--surface);
   border-radius: 18px;
   width: min(620px, 100%);
@@ -1525,7 +1547,22 @@ textarea {
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-lg);
-  animation: pop 0.22s var(--ease-out);
+  /* Transitions, not keyframes: a close can be caught and reversed mid-way. */
+  transition: transform 0.22s var(--ease-out), opacity 0.18s ease-out;
+}
+.modal-backdrop[data-state="closed"] .modal-dim {
+  opacity: 0;
+}
+.modal-backdrop[data-state="closed"] .modal {
+  opacity: 0;
+  transform: translateY(8px) scale(0.985);
+}
+/* While a finger holds it, the sheet is the finger: no easing in the way. */
+.modal.is-dragging {
+  transition: none;
+}
+.modal-grabber {
+  display: none;
 }
 .modal-head {
   display: flex;
@@ -1541,6 +1578,7 @@ textarea {
 .modal-body {
   padding: 12px 24px 22px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .modal-body > .note.block + .note.block {
   margin-top: 10px;
@@ -1720,9 +1758,15 @@ textarea {
   }
   .alert-card {
     animation-name: alert-drop;
+    touch-action: none; /* swiped up to dismiss (ChargeAlerts.tsx) */
   }
   .alert-card.is-leaving {
     animation-name: alert-lift;
+  }
+  .alert-card.is-dragging {
+    animation: none;
+    user-select: none;
+    -webkit-user-select: none;
   }
 }
 @keyframes alert-drop {
@@ -2269,17 +2313,6 @@ label.btn.is-disabled {
     transform: rotate(360deg);
   }
 }
-@keyframes fade {
-  from {
-    opacity: 0;
-  }
-}
-@keyframes pop {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.985);
-  }
-}
 @keyframes rise {
   from {
     opacity: 0;
@@ -2304,12 +2337,6 @@ label.btn.is-disabled {
     background-position: -100% 0;
   }
 }
-@keyframes sheet {
-  from {
-    transform: translateY(100%);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -2586,23 +2613,43 @@ label.btn.is-disabled {
     grid-column: auto;
   }
 
-  /* Dialogs become bottom sheets. */
+  /* Dialogs become bottom sheets: they slide up on the iOS sheet curve, and a finger can drag
+     them back down (Modal.tsx). */
   .modal-backdrop {
     align-items: flex-end;
     padding: 0;
   }
+  .modal-dim {
+    transition: opacity 0.5s cubic-bezier(0.32, 0.72, 0, 1);
+  }
   .modal {
     width: 100%;
-    max-height: 92vh;
-    max-height: 92dvh;
+    max-height: min(92dvh, 100%); /* 100%: what is left above the keyboard */
     border-radius: 20px 20px 0 0;
-    animation: sheet 0.28s var(--ease-out);
+    box-shadow: 0 -12px 48px -20px rgba(36, 26, 21, 0.45);
+    touch-action: none; /* the sheet owns touches; its scrolling body still scrolls */
+    transition: transform 0.5s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .modal-backdrop[data-state="closed"] .modal {
+    opacity: 1;
+    transform: translateY(100%);
   }
   .modal-wide {
     width: 100%;
   }
+  .modal-grabber {
+    display: block;
+    flex: none;
+    width: 36px;
+    height: 5px;
+    margin: 8px auto 0;
+    border-radius: 3px;
+    background: var(--line-strong);
+  }
   .modal-head {
-    padding: 16px 16px 4px 20px;
+    padding: 8px 16px 4px 20px;
+    user-select: none;
+    -webkit-user-select: none;
   }
   .modal-body {
     padding: 10px 20px 20px;

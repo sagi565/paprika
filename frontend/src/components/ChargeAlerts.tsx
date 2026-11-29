@@ -1,9 +1,10 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 import { api, type Charge } from "../api";
 import { currentMonth, formatMoney, monthLabel } from "../format";
 import { openWhatsAppModal } from "../whatsapp";
 import { AlertIcon, CloseIcon, WhatsAppIcon } from "./icons";
+import { isPhone, useSwipe } from "./swipe";
 
 // A failed charge, or a failed WhatsApp send of an invoice, pops up once on each device. The
 // device remembers what it has shown, by row and failure time, so a retry that fails again pops
@@ -167,6 +168,17 @@ function AlertCard({ alert }: { alert: Alert }) {
     return () => window.clearTimeout(t);
   }, [paused]);
 
+  // On phones it drops in from the top, so a flick up sends it back where it came from.
+  const card = useRef<HTMLDivElement>(null);
+  useSwipe(card, {
+    direction: -1,
+    canStart: () => isPhone() && !leaving,
+    onProgress: (p) => {
+      if (card.current) card.current.style.opacity = p > 0 ? String(1 - p * 0.7) : "";
+    },
+    onDismiss: () => dismiss(alert.id),
+  });
+
   const { charges, kind } = alert;
   const wa = kind === "whatsapp";
   const first = charges[0];
@@ -192,6 +204,7 @@ function AlertCard({ alert }: { alert: Alert }) {
 
   return (
     <div
+      ref={card}
       className={`alert-card${wa ? " alert-wa" : ""}${leaving ? " is-leaving" : ""}`}
       role="alert"
       onMouseEnter={() => setPaused(true)}
