@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { api, type Client, type ClientInput, type ImportResult } from "../api";
-import { CheckIcon, PlusIcon, PrinterIcon, SearchIcon, UploadIcon } from "../components/icons";
+import { api, type Client, type ClientInput } from "../api";
+import { CheckIcon, PlusIcon, PrinterIcon, SearchIcon } from "../components/icons";
 import { Modal } from "../components/Modal";
 import { toast, toastError } from "../components/toast";
 import { formatPhone } from "../format";
@@ -20,8 +20,6 @@ const EMPTY: ClientInput = {
   auto_print: false,
   auto_whatsapp: true,
 };
-
-const CSV_TEMPLATE = "﻿שם הגן,שם הגננת,טלפון,מייל,שם לחשבונית,ח.פ,כתובת,הערות\nגן לדוגמה,רונית,050-1234567,,,,,\n";
 
 /**
  * Creates Grow's card page and shows it in `tab` (opened by the caller during the click).
@@ -45,23 +43,14 @@ async function startCardFill(c: Client, tab: Window | null): Promise<string | nu
   return res.url;
 }
 
-function downloadTemplate() {
-  const url = URL.createObjectURL(new Blob([CSV_TEMPLATE], { type: "text/csv;charset=utf-8" }));
-  const a = Object.assign(document.createElement("a"), { href: url, download: "gans-template.csv" });
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
 export function Clients() {
   const [query, setQuery] = useState("");
   const [showInactive, setShowInactive] = useState(false);
   const [list, setList] = useState<Client[] | null>(null);
   const [editing, setEditing] = useState<Client | "new" | null>(null);
-  const [importResult, setImportResult] = useState<ImportResult | null>(null);
   // /clients?nocard=1 (from the home page) opens on the kindergartens that still need a card.
   const [params] = useSearchParams();
   const [onlyNoCard, setOnlyNoCard] = useState(() => params.get("nocard") === "1");
-  const fileInput = useRef<HTMLInputElement>(null);
   const noCardCount = list?.filter((c) => !c.has_card_token).length ?? 0;
   const shown = (list ?? []).filter((c) => !onlyNoCard || !c.has_card_token);
 
@@ -111,19 +100,6 @@ export function Clients() {
     }
   };
 
-  const importFile = async (file: File | undefined) => {
-    if (!file) return;
-    try {
-      const result = await api.importClients(file);
-      setImportResult(result);
-      load();
-    } catch (err) {
-      toastError(err);
-    } finally {
-      if (fileInput.current) fileInput.current.value = "";
-    }
-  };
-
   const activeCount = list?.filter((c) => c.active).length ?? 0;
 
   return (
@@ -139,21 +115,10 @@ export function Clients() {
           )}
         </div>
         <div className="head-actions">
-          <button className="btn" onClick={() => fileInput.current?.click()}>
-            <UploadIcon />
-            ייבוא מקובץ
-          </button>
           <button className="btn btn-primary" onClick={() => setEditing("new")}>
             <PlusIcon />
             הוספת גן
           </button>
-          <input
-            ref={fileInput}
-            type="file"
-            accept=".csv,text/csv"
-            hidden
-            onChange={(e) => importFile(e.target.files?.[0])}
-          />
         </div>
       </div>
 
@@ -217,7 +182,7 @@ export function Clients() {
               </>
             ) : (
               <>
-                <p>עוד אין גנים. מוסיפים גן אחד, או מייבאים את כל הרשימה מקובץ אקסל שנשמר כ-CSV.</p>
+                <p>עוד אין גנים. מוסיפים את הגן הראשון כאן.</p>
                 <button className="btn btn-primary" onClick={() => setEditing("new")}>
                   <PlusIcon />
                   הוספת גן
@@ -295,36 +260,6 @@ export function Clients() {
         />
       )}
 
-      {importResult && (
-        <Modal
-          title="תוצאות הייבוא"
-          onClose={() => setImportResult(null)}
-          footer={
-            <button className="btn btn-primary" onClick={() => setImportResult(null)}>
-              סגירה
-            </button>
-          }
-        >
-          <p className="lead">
-            נוספו {importResult.created} גנים
-            {importResult.skipped > 0 && `, ${importResult.skipped} דולגו כי כבר קיימים`}.
-          </p>
-          {importResult.errors.length > 0 && (
-            <ul className="error-list">
-              {importResult.errors.map((e) => (
-                <li key={e}>{e}</li>
-              ))}
-            </ul>
-          )}
-        </Modal>
-      )}
-
-      <p className="footnote">
-        ייבוא מקובץ CSV (אפשר לשמור מאקסל כ-CSV).{" "}
-        <button className="link-btn" onClick={downloadTemplate}>
-          הורדת קובץ לדוגמה
-        </button>
-      </p>
     </div>
   );
 }
