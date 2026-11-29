@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..auth import require_auth
@@ -98,12 +98,22 @@ def update_client(client_id: int, body: ClientIn, db: Session = Depends(get_db))
 
 
 @router.delete("/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_client(client_id: int, db: Session = Depends(get_db)):
+def delete_client(client_id: int, with_history: bool = False, db: Session = Depends(get_db)):
+    """Delete a kindergarten. One with charges is normally only deactivated; `with_history`
+    (for test kindergartens) also deletes its charges and invoice images, and only once the
+    kindergarten is inactive, so real billing history can't go by accident."""
     client = _get_client(db, client_id)
-    if db.scalar(select(Charge.id).where(Charge.client_id == client_id).limit(1)) is not None:
+    has_charges = db.scalar(select(Charge.id).where(Charge.client_id == client_id).limit(1)) is not None
+    if has_charges and not with_history:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "לגן יש היסטוריית חיובים, ולכן אי אפשר למחוק אותו. אפשר לסמן אותו כלא פעיל."
         )
+    if has_charges and client.active:
+        raise HTTPException(status.HTTP_409_CONFLICT, "קודם מסמנים את הגן כלא פעיל, ורק אז מוחקים אותו עם החיובים.")
+    if has_charges:
+        # invoice_images go with their charge (ON DELETE CASCADE); Grow invoice notices keep a NULL link.
+        db.execute(delete(Charge).where(Charge.client_id == client_id))
+        log.warning("Deleted client %s together with its charges", client_id)
     db.delete(client)
     db.commit()
 
