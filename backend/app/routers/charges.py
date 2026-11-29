@@ -94,6 +94,11 @@ def update_charge(charge_id: int, body: ChargeUpdate, db: Session = Depends(get_
     if ch.status not in ChargeStatus.EDITABLE:
         raise HTTPException(status.HTTP_409_CONFLICT, "אי אפשר לשנות סכום אחרי חיוב")
     ch.amount = Decimal(str(round(body.amount, 2))) if body.amount is not None else None
+    if ch.amount is None and ch.status == ChargeStatus.FAILED and ch.grow_unique_id is None:
+        # Clearing the amount of a row that failed before reaching Grow (no card, a clear
+        # decline) starts it over. A row with an outstanding Grow identifier keeps its status
+        # and message: its outcome may be unknown, and the retry must reuse that identifier.
+        ch.status, ch.error = ChargeStatus.PENDING, None
     db.commit()
     return ChargeOut.of(ch)
 
