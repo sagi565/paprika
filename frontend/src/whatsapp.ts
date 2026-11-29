@@ -39,6 +39,12 @@ export function useWhatsApp(): WhatsAppStatus | null {
   return status;
 }
 
+/** Opens the WhatsApp link dialog (in the top bar's layout) from anywhere: an alert, a warning. */
+export const OPEN_WHATSAPP_EVENT = "paprika:open-whatsapp";
+export function openWhatsAppModal() {
+  window.dispatchEvent(new Event(OPEN_WHATSAPP_EVENT));
+}
+
 /** 972501234567 -> 050-1234567 */
 export function localPhone(phone: string | null): string {
   if (!phone) return "";

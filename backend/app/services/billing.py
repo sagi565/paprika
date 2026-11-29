@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from ..db import SessionLocal
 from ..models import Charge, ChargeStatus, Client, GrowInvoiceNotice
-from . import invoices
+from . import invoices, printer, relay, whatsapp
 from .grow import (
     DUPLICATE_UNIQUE_ID,
     MAX_UNIQUE_ID,
@@ -27,9 +27,10 @@ from .grow import (
 log = logging.getLogger(__name__)
 
 DONE = (ChargeStatus.CHARGED, ChargeStatus.SENT)
-INVOICE_WAITING = "ממתינים לחשבונית מ-Grow. בודקים שוב לבד כל כמה דקות."
+INVOICE_WAITING = "Grow עוד לא שלח את החשבונית. כשהיא תגיע, היא תופיע כאן לבד. אפשר גם להעלות אותה."
 INVOICE_FAILED = "לא הצלחנו להפוך את החשבונית מ-Grow לתמונה. אפשר להעלות אותה ידנית."
-# How long the background check keeps asking Grow for a missing invoice.
+# How long the background check keeps looking for a missing invoice. It never asks Grow:
+# it picks up a link that came in Grow's notification and retries a download that failed.
 INVOICE_RETRY_DAYS = 14
 NOTICE_MATCH_DAYS = 60
 
@@ -56,6 +57,17 @@ def shift_month(month: str, delta: int) -> str:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# Rows the billing page lists: every active kindergarten's. An inactive one's only where money
+# may have moved: charged, sent, mid-charge, or a failed attempt that may have reached Grow
+# (only those keep grow_unique_id). Needs Charge joined to Client.
+LISTED = or_(
+    Client.active.is_(True),
+    Charge.status.not_in(ChargeStatus.CHARGEABLE),
+    Charge.grow_unique_id.is_not(None),
+)
+ACTIVE_CLIENT = Charge.client_id.in_(select(Client.id).where(Client.active.is_(True)))
 
 
 def ensure_month_rows(db: Session, month: str) -> None:
@@ -93,7 +105,8 @@ def claim_one(db: Session, charge_id: int) -> bool:
 
 
 def claim_month(db: Session, month: str) -> list[int]:
-    return _claim(db, Charge.month == month)
+    """The "charge all" button never charges an inactive kindergarten."""
+    return _claim(db, Charge.month == month, ACTIVE_CLIENT)
 
 
 def process_many(charge_ids: list[int]) -> None:
@@ -110,8 +123,7 @@ def process_charge(charge_id: int) -> None:
         gateway = get_gateway()
         card_token = ch.client.grow_card_token
         if not card_token:
-            ch.status, ch.error = ChargeStatus.FAILED, "אין כרטיס שמור לגן הזה"
-            db.commit()
+            _fail(db, ch, "אין כרטיס שמור לגן הזה")
             return
         if ch.grow_unique_id is None:
             # Saved before calling Grow, so a crash mid-request leaves it for the retry.
@@ -132,16 +144,20 @@ def process_charge(charge_id: int) -> None:
                 _resolve_duplicate(db, ch, card_token)
                 return
             # A clear decline: the next attempt is a new request with a new identifier.
-            ch.status, ch.error, ch.grow_unique_id = ChargeStatus.FAILED, str(exc), None
-            db.commit()
+            ch.grow_unique_id = None
+            _fail(db, ch, str(exc))
             return
         except Exception:
             log.exception("Grow charge failed unexpectedly (charge %s)", charge_id)
-            ch.status, ch.error = ChargeStatus.FAILED, UNKNOWN_OUTCOME
-            db.commit()
+            _fail(db, ch, UNKNOWN_OUTCOME)
             return
 
         _mark_charged(db, ch, result)
+
+
+def _fail(db: Session, ch: Charge, error: str) -> None:
+    ch.status, ch.error, ch.failed_at = ChargeStatus.FAILED, error, _now()
+    db.commit()
 
 
 def _assign_unique_id(db: Session, ch: Charge) -> None:
@@ -160,13 +176,12 @@ def _resolve_duplicate(db: Session, ch: Charge, card_token: str) -> None:
         found = get_gateway().find_token_charge(card_token, ch.grow_unique_id)
     except Exception:
         log.exception("Looking up an earlier Grow attempt failed (charge %s)", ch.id)
-        ch.status, ch.error = ChargeStatus.FAILED, UNKNOWN_OUTCOME
-        db.commit()
+        _fail(db, ch, UNKNOWN_OUTCOME)
         return
     if found is None:
         log.info("Earlier Grow attempt for charge %s did not complete", ch.id)
-        ch.status, ch.error, ch.grow_unique_id = ChargeStatus.FAILED, NOT_FOUND_AFTER_DUPLICATE, None
-        db.commit()
+        ch.grow_unique_id = None
+        _fail(db, ch, NOT_FOUND_AFTER_DUPLICATE)
         return
     log.info("Charge %s was already charged in Grow (transaction %s)", ch.id, found.transaction_id)
     _mark_charged(db, ch, found)
@@ -245,8 +260,10 @@ def attach_invoice(db: Session, ch: Charge) -> None:
         _apply_notice(db, ch, raw)
         source = get_gateway().find_invoice(ch.grow_transaction_id or "", raw)
         ch.grow_payload = dump_raw(raw)  # keeps the invoice link Grow gave us
-        invoices.store_invoice(db, ch, invoices.source_to_png(source))
+        png = invoices.source_to_png(source)
+        invoices.store_invoice(db, ch, png)
         ch.invoice_error = None
+        invoice_arrived(db, ch, png)
     except InvoiceNotReady:
         ch.grow_payload = dump_raw(raw)
         ch.invoice_error = INVOICE_WAITING
@@ -259,6 +276,42 @@ def attach_invoice(db: Session, ch: Charge) -> None:
     db.commit()
 
 
+def invoice_arrived(db: Session, ch: Charge, png: bytes) -> None:
+    """What happens by itself once a charge has its invoice: the automatic print and the
+    automatic WhatsApp send, each only if the kindergarten asked for it. Never raises."""
+    auto_print(db, ch, png)
+    try:
+        whatsapp.auto_send(db, ch)
+    except Exception:
+        log.exception("Queueing the automatic WhatsApp send failed (charge %s)", ch.id)
+
+
+def auto_print(db: Session, ch: Charge, png: bytes) -> None:
+    """Send the charge's invoice to the business's printer, if the kindergarten asked for its
+    invoices to be printed automatically (clients.auto_print). Once per charge, whichever way the
+    invoice arrived (Grow's notification, the retry, or the owner's upload). The caller commits.
+    A failed send is kept on the row (print_error) and never fails the invoice."""
+    client = ch.client
+    if not client.auto_print or ch.printed_at is not None:
+        return
+    try:
+        printer.send_to_printer(
+            png,
+            filename=f"invoice-{ch.month}-{ch.id}.pdf",
+            subject=f"חשבונית {client.name} {ch.month}",
+        )
+    except relay.RelayError as exc:
+        log.warning("Automatic print failed (charge %s): %s", ch.id, exc)
+        ch.print_error = f"ההדפסה האוטומטית נכשלה: {exc}"
+        return
+    except Exception:
+        log.exception("Automatic print failed unexpectedly (charge %s)", ch.id)
+        ch.print_error = "ההדפסה האוטומטית נכשלה"
+        return
+    ch.printed_at, ch.print_error = _now(), None
+    log.info("Invoice of charge %s sent to the printer automatically", ch.id)
+
+
 def attach_invoice_by_id(charge_id: int) -> None:
     """For background tasks (e.g. Grow's invoice notification)."""
     with SessionLocal() as db:
@@ -268,8 +321,8 @@ def attach_invoice_by_id(charge_id: int) -> None:
 
 
 def retry_missing_invoices() -> None:
-    """Ask Grow again for invoices that haven't come: every few minutes in the first hour
-    after the charge, then every half hour, for two weeks."""
+    """Look again for invoices that haven't come: every few minutes in the first hour after
+    the charge, then every half hour, for two weeks."""
     now = _now()
     with SessionLocal() as db:
         rows = db.scalars(
@@ -305,6 +358,6 @@ def recover_interrupted(db: Session) -> None:
     db.execute(
         update(Charge)
         .where(Charge.status == ChargeStatus.PROCESSING)
-        .values(status=ChargeStatus.FAILED, error=UNKNOWN_OUTCOME)
+        .values(status=ChargeStatus.FAILED, error=UNKNOWN_OUTCOME, failed_at=_now())
     )
     db.commit()

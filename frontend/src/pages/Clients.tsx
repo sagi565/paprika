@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, type Client, type ClientInput, type ImportResult } from "../api";
-import { CheckIcon, PlusIcon, SearchIcon, UploadIcon } from "../components/icons";
+import { CheckIcon, PlusIcon, PrinterIcon, SearchIcon, UploadIcon } from "../components/icons";
 import { Modal } from "../components/Modal";
 import { toast, toastError } from "../components/toast";
 import { formatPhone } from "../format";
@@ -16,6 +16,8 @@ const EMPTY: ClientInput = {
   address: null,
   notes: null,
   active: true,
+  auto_print: false,
+  auto_whatsapp: true,
 };
 
 // Grow requires the customer's consent before a card is kept for future charges.
@@ -239,6 +241,12 @@ export function Clients() {
                 <span className="c-name">
                   <span className="name">{c.name}</span>
                   {!c.active && <span className="sub">לא פעיל</span>}
+                  {!c.auto_whatsapp && <span className="sub">בלי שליחה אוטומטית בוואטסאפ</span>}
+                  {c.auto_print && (
+                    <span className="sub">
+                      <PrinterIcon size={13} /> הדפסה אוטומטית
+                    </span>
+                  )}
                 </span>
                 <span className="c-contact">{c.contact_name ?? "—"}</span>
                 <span className="c-phone mono">{formatPhone(c.phone)}</span>
@@ -450,16 +458,16 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
           <span>שם הגננת</span>
           <input {...text("contact_name")} />
         </label>
-        <label className={client ? "field" : "field span-2"}>
+        <label className="field">
           <span>טלפון *</span>
           <input required inputMode="tel" dir="ltr" {...text("phone")} />
         </label>
+        <label className="field">
+          <span>מייל (לא חובה)</span>
+          <input type="email" dir="ltr" autoComplete="off" {...text("email")} />
+        </label>
         {client && (
           <>
-            <label className="field">
-              <span>מייל</span>
-              <input type="email" dir="ltr" {...text("email")} />
-            </label>
             <label className="field">
               <span>שם לחשבונית</span>
               <input {...text("invoice_name")} placeholder="אם שונה משם הגן" />
@@ -484,6 +492,20 @@ function ClientModal({ client, onClose, onSaved }: { client: Client | null; onCl
             גן פעיל (מופיע בחיובים החודשיים)
           </label>
         )}
+        <label className="check span-2">
+          <input type="checkbox" checked={form.auto_whatsapp} onChange={(e) => set("auto_whatsapp", e.target.checked)} />
+          <span>
+            שליחה אוטומטית בוואטסאפ לגננת
+            <span className="check-sub">אחרי כל חיוב של הגן, תמונת החשבונית נשלחת לבד מהוואטסאפ של העסק לטלפון של הגן.</span>
+          </span>
+        </label>
+        <label className="check span-2">
+          <input type="checkbox" checked={form.auto_print} onChange={(e) => set("auto_print", e.target.checked)} />
+          <span>
+            הדפסה אוטומטית של החשבונית
+            <span className="check-sub">אחרי כל חיוב של הגן, החשבונית נשלחת למדפסת לבד.</span>
+          </span>
+        </label>
       </form>
 
       {client && (
@@ -598,6 +620,6 @@ function CardConsentModal({ client, onClose, onConfirm }: { client: Client; onCl
 }
 
 function pickInput(c: Client): ClientInput {
-  const { name, contact_name, phone, email, invoice_name, tax_id, address, notes, active } = c;
-  return { name, contact_name, phone, email, invoice_name, tax_id, address, notes, active };
+  const { name, contact_name, phone, email, invoice_name, tax_id, address, notes, active, auto_print, auto_whatsapp } = c;
+  return { name, contact_name, phone, email, invoice_name, tax_id, address, notes, active, auto_print, auto_whatsapp };
 }

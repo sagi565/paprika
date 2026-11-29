@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..auth import require_auth
@@ -31,6 +31,8 @@ HEADER_ALIASES = {
     "tax_id": ("tax_id", "ח.פ", 'ח"פ', "מספר עוסק"),
     "address": ("address", "כתובת"),
     "notes": ("notes", "הערות"),
+    "auto_print": ("auto_print", "הדפסה אוטומטית"),
+    "auto_whatsapp": ("auto_whatsapp", "שליחה אוטומטית בוואטסאפ"),
 }
 
 
@@ -55,20 +57,40 @@ def _first_error(exc: ValidationError) -> str:
     return f"{label}: {err['msg'].removeprefix('Value error, ')}"
 
 
+_QUOTES = re.compile(r"[\"'`׳״]")
+_PHONE_QUERY = re.compile(r"[\d\s()+\-]+")
+
+
+def _normalize(text: str) -> str:
+    return _QUOTES.sub("", text).casefold()
+
+
+def _matches(client: Client, q: str) -> bool:
+    """Every word of the query must appear in the kindergarten's or the teacher's name, and a
+    number only as a whole number: "גן 8" finds גן 8, not גן 18 or גן 81. A query that is
+    only a phone number (4+ digits, or starting with 0) also matches the phone.
+    The frontend's matchesClient (src/search.ts) applies the same rules."""
+    if _PHONE_QUERY.fullmatch(q):
+        digits = re.sub(r"\D", "", q)
+        if digits.startswith("972"):
+            digits = "0" + digits[3:]
+        if (len(digits) >= 4 or digits.startswith("0")) and digits in client.phone:
+            return True
+    text = _normalize(f"{client.name} {client.contact_name or ''}")
+    return all(
+        re.search(rf"(?<!\d){word}(?!\d)", text) if word.isdecimal() else word in text
+        for word in _normalize(q).split()
+    )
+
+
 @router.get("", response_model=list[ClientOut])
 def list_clients(q: str = "", include_inactive: bool = False, db: Session = Depends(get_db)):
     stmt = select(Client).order_by(Client.name)
     if not include_inactive:
         stmt = stmt.where(Client.active.is_(True))
+    clients = db.scalars(stmt).all()
     q = q.strip()
-    if q:
-        like = f"%{q}%"
-        conditions = [Client.name.ilike(like), Client.contact_name.ilike(like)]
-        digits = re.sub(r"\D", "", q)
-        if digits:
-            conditions.append(Client.phone.contains(digits))
-        stmt = stmt.where(or_(*conditions))
-    return db.scalars(stmt).all()
+    return [c for c in clients if _matches(c, q)] if q else clients
 
 
 @router.post("", response_model=ClientOut, status_code=status.HTTP_201_CREATED)

@@ -9,7 +9,7 @@ from ..auth import require_auth
 from ..db import get_db
 from ..models import Charge, ChargeStatus, Client
 from ..schemas import ClientCounts, CurrentMonth, DashboardOut, MonthRevenue, TopClient, YearRevenue
-from ..services.billing import ensure_month_rows, shift_month
+from ..services.billing import LISTED, ensure_month_rows, shift_month
 
 router = APIRouter(tags=["dashboard"], dependencies=[Depends(require_auth)])
 
@@ -32,7 +32,7 @@ def dashboard(months: int = Query(12, ge=3, le=36), db: Session = Depends(get_db
         charged[month] += 1
 
     this_month = db.execute(
-        select(Charge.status, Charge.amount).where(Charge.month == current)
+        select(Charge.status, Charge.amount).join(Charge.client).where(Charge.month == current, LISTED)
     ).all()
 
     def count(*statuses: str) -> int:

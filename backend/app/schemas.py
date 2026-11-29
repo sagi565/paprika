@@ -18,6 +18,10 @@ def normalize_phone(value: str) -> str:
     return digits
 
 
+# One address, no spaces or lists: invoices are emailed to it (services/invoice_email.py).
+EMAIL_PATTERN = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
+
+
 class ClientIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     contact_name: str | None = Field(default=None, max_length=200)
@@ -28,6 +32,10 @@ class ClientIn(BaseModel):
     address: str | None = Field(default=None, max_length=300)
     notes: str | None = None
     active: bool = True
+    # Every invoice of this kindergarten is printed automatically when it arrives.
+    auto_print: bool = False
+    # ...and sent on WhatsApp to the kindergarten's phone automatically.
+    auto_whatsapp: bool = True
 
     @field_validator("name", "contact_name", "email", "invoice_name", "tax_id", "address", "notes", mode="before")
     @classmethod
@@ -42,9 +50,22 @@ class ClientIn(BaseModel):
     def check_phone(cls, v: str) -> str:
         return normalize_phone(v)
 
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str | None) -> str | None:
+        if v is not None and not EMAIL_PATTERN.fullmatch(v):
+            raise ValueError("כתובת מייל לא תקינה")
+        return v
+
 
 class ClientOut(ClientIn):
     model_config = ConfigDict(from_attributes=True)
+
+    # An address saved before it was checked is still shown, so it can be fixed.
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str | None) -> str | None:
+        return v
 
     id: int
     has_card_token: bool
@@ -59,7 +80,10 @@ class ClientBrief(BaseModel):
     name: str
     contact_name: str | None
     phone: str
+    email: str | None
     active: bool
+    auto_print: bool
+    auto_whatsapp: bool
     has_card_token: bool
 
 
@@ -74,7 +98,13 @@ class ChargeOut(BaseModel):
     invoice_key: str | None  # changes when the invoice image is replaced (cache busting)
     wa_state: str | None  # direct WhatsApp send: queued / sending / failed
     wa_error: str | None
+    wa_failed_at: datetime | None  # each WhatsApp failure pops up once per device, keyed by it
     grow_transaction_id: str | None
+    failed_at: datetime | None
+    emailed_at: datetime | None
+    emailed_to: str | None
+    printed_at: datetime | None  # automatic print (the kindergarten's auto_print)
+    print_error: str | None
     charged_at: datetime | None
     sent_at: datetime | None
     updated_at: datetime
@@ -93,7 +123,13 @@ class ChargeOut(BaseModel):
             invoice_key=ch.invoice_image,
             wa_state=ch.wa_state,
             wa_error=ch.wa_error,
+            wa_failed_at=ch.wa_failed_at,
             grow_transaction_id=ch.grow_transaction_id,
+            failed_at=ch.failed_at,
+            emailed_at=ch.emailed_at,
+            emailed_to=ch.emailed_to,
+            printed_at=ch.printed_at,
+            print_error=ch.print_error,
             charged_at=ch.charged_at,
             sent_at=ch.sent_at,
             updated_at=ch.updated_at,
@@ -121,6 +157,16 @@ class MonthOut(BaseModel):
     month: str
     rows: list[ChargeOut]
     summary: MonthSummary
+
+
+class ChargeAlerts(BaseModel):
+    """Recent failed charges and failed WhatsApp sends, for the pop-up alerts on every open
+    device, and how many charges and sends are still running (the site checks again until none are)."""
+
+    processing: int
+    sending: int
+    failed: list[ChargeOut]
+    wa_failed: list[ChargeOut]
 
 
 class ChargeUpdate(BaseModel):

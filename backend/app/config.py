@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     # Headless Chromium, used only when Grow's invoice link is a web page rather than a PDF.
     chromium_bin: str = "chromium"
 
+    # Printing and emailing invoices: the mail is sent by a Google Apps Script in the owner's
+    # Gmail (tools/print-relay.gs; Render's free plan blocks SMTP), to the Brother printer or to a
+    # kindergarten. The script's web app URL, and a shared secret that is also pasted into it.
+    print_relay_url: str = ""
+    print_relay_secret: str = ""
+
     @field_validator("database_url")
     @classmethod
     def use_psycopg_driver(cls, v: str) -> str:

@@ -34,3 +34,9 @@ services:
         sync: false
       - key: GROW_WEBHOOK_KEY
         generateValue: true
+      # Printing and emailing invoices (DEPLOY.md, section 7): the Apps Script web app URL,
+      # entered in the Render dashboard, and the secret that is also pasted into the script.
+      - key: PRINT_RELAY_URL
+        sync: false
+      - key: PRINT_RELAY_SECRET
+        generateValue: true

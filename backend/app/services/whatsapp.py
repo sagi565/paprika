@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PIL import Image
-from sqlalchemy import or_, update
+from sqlalchemy import func, or_, update
 from sqlalchemy.orm import Session, joinedload
 
 from ..config import settings
@@ -44,6 +44,7 @@ UNSURE_HINT = "בדקו בצ׳אט עם הגננת אם ההודעה יצאה ל
 
 _run_lock = threading.Lock()  # one wacli process at a time
 _state_lock = threading.Lock()
+_last_send = 0.0  # time.monotonic() of the last send; sends are spaced by SEND_GAP (see send_image)
 
 
 class WhatsAppError(Exception):
@@ -361,10 +362,17 @@ def send_image(phone: str, image_png: bytes, text: str) -> str | None:
     to = international(phone)
     if not re.fullmatch(r"9725\d{8}", to):
         raise WhatsAppError("לגן אין מספר נייד (05X), ולכן אי אפשר לשלוח לו בוואטסאפ. עדכנו את הטלפון בעמוד הגנים.")
+    global _last_send
     with _run_lock:
         with SessionLocal() as db:
             if db.get(WhatsAppSession, 1) is None:
                 raise WhatsAppError(NOT_LINKED)
+        # Sends from any thread (a batch, the automatic sends after a charge run) are spaced out:
+        # WhatsApp flags rapid-fire senders.
+        wait = SEND_GAP - (time.monotonic() - _last_send)
+        if wait > 0:
+            time.sleep(wait)
+        _last_send = time.monotonic()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "invoice.jpg"
             path.write_bytes(_as_jpeg(image_png))
@@ -410,10 +418,27 @@ def claim(db: Session, *conditions) -> list[int]:
 
 
 def send_many(charge_ids: list[int]) -> None:
-    for i, charge_id in enumerate(charge_ids):
-        if i:
-            time.sleep(SEND_GAP)
+    for charge_id in charge_ids:  # send_image spaces the sends out
         send_charge(charge_id)
+
+
+def auto_send(db: Session, ch: Charge) -> None:
+    """Queue the charge's invoice for the kindergarten's WhatsApp, if the kindergarten asked for
+    it (clients.auto_whatsapp, on by default): once per charge, as soon as the invoice arrives,
+    whichever way (Grow's notification, the retry, the owner's upload). The send itself runs in
+    its own thread, so a charge run isn't slowed down by it. A failure (WhatsApp not linked, no
+    mobile number...) lands on the row like a manual send's, and pops up on every open device."""
+    if not ch.client.auto_whatsapp or ch.wa_auto_at is not None or ch.status != ChargeStatus.CHARGED:
+        return
+    ch.wa_auto_at = datetime.now(timezone.utc)
+    db.flush()
+    if claim(db, Charge.id == ch.id):
+        threading.Thread(target=send_charge, args=(ch.id,), name=f"wa-auto-{ch.id}", daemon=True).start()
+        log.info("Invoice of charge %s queued for WhatsApp automatically", ch.id)
+
+
+def _failed(ch: Charge, error: str) -> None:
+    ch.wa_state, ch.wa_error, ch.wa_failed_at = "failed", error, datetime.now(timezone.utc)
 
 
 def send_charge(charge_id: int) -> None:
@@ -424,7 +449,7 @@ def send_charge(charge_id: int) -> None:
             return
         img = db.get(InvoiceImage, ch.id)
         if img is None:
-            ch.wa_state, ch.wa_error = "failed", "אין תמונת חשבונית"
+            _failed(ch, "אין תמונת חשבונית")
             db.commit()
             return
         ch.wa_state = "sending"
@@ -432,12 +457,12 @@ def send_charge(charge_id: int) -> None:
         try:
             message_id = send_image(ch.client.phone, img.image, caption(ch))
         except WhatsAppError as exc:
-            ch.wa_state, ch.wa_error = "failed", str(exc)
+            _failed(ch, str(exc))
             db.commit()
             return
         except Exception:
             log.exception("WhatsApp send failed unexpectedly (charge %s)", charge_id)
-            ch.wa_state, ch.wa_error = "failed", "השליחה נכשלה. " + UNSURE_HINT
+            _failed(ch, "השליחה נכשלה. " + UNSURE_HINT)
             db.commit()
             return
         ch.status, ch.sent_at = ChargeStatus.SENT, datetime.now(timezone.utc)
@@ -452,6 +477,6 @@ def recover_interrupted(db: Session) -> None:
     db.execute(
         update(Charge)
         .where(Charge.wa_state == "sending")
-        .values(wa_state="failed", wa_error="השרת הופעל מחדש באמצע השליחה. " + UNSURE_HINT)
+        .values(wa_state="failed", wa_error="השרת הופעל מחדש באמצע השליחה. " + UNSURE_HINT, wa_failed_at=func.now())
     )
     db.commit()

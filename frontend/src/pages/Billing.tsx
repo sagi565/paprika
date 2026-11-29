@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type Charge, type MonthData } from "../api";
+import { CHARGES_STARTED, reportCharges } from "../components/ChargeAlerts";
 import { Chevron } from "../components/Chevron";
-import { AlertIcon, CheckIcon, SearchIcon, WhatsAppIcon } from "../components/icons";
+import { AlertIcon, CheckIcon, MailIcon, PrinterIcon, SearchIcon, WhatsAppIcon } from "../components/icons";
 import { Modal } from "../components/Modal";
 import { MonthBoard, type StripCell } from "../components/MonthBoard";
 import { StatusBadge } from "../components/StatusBadge";
@@ -16,39 +17,35 @@ import {
   monthLabel,
   shiftMonth,
 } from "../format";
-import { localPhone, refreshWhatsApp, useWhatsApp } from "../whatsapp";
+import { matchesClient } from "../search";
+import { localPhone, openWhatsAppModal, refreshWhatsApp, useWhatsApp } from "../whatsapp";
 
-type Filter = "all" | "pending" | "failed" | "charged" | "sent";
+type Filter = "all" | "pending" | "failed" | "charged";
 
 // The WhatsApp run's filters come first.
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "הכל" },
-  { key: "charged", label: "לשליחה" },
+  { key: "charged", label: "חויבו" },
   { key: "failed", label: "נכשלו" },
-  { key: "pending", label: "ממתינים" },
-  { key: "sent", label: "נשלחו" },
+  { key: "pending", label: "לא חויבו" },
 ];
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
+/** Keeps an email address (left to right) whole inside a Hebrew sentence. */
+const isolate = (text: string) => `\u2068${text}\u2069`;
+
 function matchesFilter(row: Charge, filter: Filter): boolean {
   if (filter === "all") return true;
   if (filter === "pending") return row.status === "pending" || row.status === "processing";
+  // A sent invoice was charged first, so "charged" covers both.
+  if (filter === "charged") return row.status === "charged" || row.status === "sent";
   return row.status === filter;
 }
 
-function matchesQuery(row: Charge, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  const digits = q.replace(/\D/g, "");
-  return (
-    row.client.name.toLowerCase().includes(q) ||
-    (row.client.contact_name ?? "").toLowerCase().includes(q) ||
-    (digits !== "" && row.client.phone.includes(digits))
-  );
-}
-
-const isChargeable = (r: Charge) => (r.status === "pending" || r.status === "failed") && (r.amount ?? 0) > 0;
+// Same rule as the backend's charge-all: an inactive kindergarten is never charged with the rest.
+const isChargeable = (r: Charge) =>
+  r.client.active && (r.status === "pending" || r.status === "failed") && (r.amount ?? 0) > 0;
 
 export function Billing() {
   const [params, setParams] = useSearchParams();
@@ -59,9 +56,27 @@ export function Billing() {
   const [filter, setFilter] = useState<Filter>("all");
   const [confirming, setConfirming] = useState(false);
 
+  // ?f=failed (from a failed-charge alert) opens on that filter; the parameter is then dropped,
+  // so the same link works again after the filter was changed by hand.
+  const paramFilter = params.get("f");
+  useEffect(() => {
+    if (!paramFilter) return;
+    if (FILTERS.some((f) => f.key === paramFilter)) setFilter(paramFilter as Filter);
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("f");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [paramFilter, setParams]);
+
   const load = useCallback(async () => {
     try {
-      setData(await api.month(month));
+      const fresh = await api.month(month);
+      setData(fresh);
+      reportCharges(fresh.rows);
     } catch (err) {
       toastError(err);
     }
@@ -82,7 +97,7 @@ export function Billing() {
   const setMonth = (m: string) => setParams(m === currentMonth() ? {} : { m });
 
   const rows = useMemo(
-    () => (data?.rows ?? []).filter((r) => matchesFilter(r, filter) && matchesQuery(r, query)),
+    () => (data?.rows ?? []).filter((r) => matchesFilter(r, filter) && matchesClient(r.client, query)),
     [data, filter, query],
   );
   const chargeable = useMemo(() => (data?.rows ?? []).filter(isChargeable), [data]);
@@ -112,6 +127,7 @@ export function Billing() {
     try {
       const { started } = await api.chargeAll(month);
       toast(started ? `מחייבים ${started} גנים…` : "אין גנים לחיוב");
+      if (started) window.dispatchEvent(new Event(CHARGES_STARTED));
       load();
     } catch (err) {
       toastError(err);
@@ -264,7 +280,13 @@ export function Billing() {
       </section>
 
       {confirming && data && (
-        <ConfirmChargeAll data={data} chargeable={chargeable} onCancel={() => setConfirming(false)} onConfirm={startChargeAll} />
+        <ConfirmChargeAll
+          data={data}
+          chargeable={chargeable}
+          noWhatsApp={!!wa && !wa.linked && chargeable.some((r) => r.client.auto_whatsapp)}
+          onCancel={() => setConfirming(false)}
+          onConfirm={startChargeAll}
+        />
       )}
       {confirmingSend && (
         <Modal
@@ -347,6 +369,19 @@ function ChargeRow({ row, onChanged }: { row: Charge; onChanged: () => void }) {
         {row.status === "charged" && row.wa_state === "failed" && row.wa_error && (
           <span className="note note-bad">{row.wa_error}</span>
         )}
+        {(row.status === "charged" || row.status === "sent") && row.emailed_at && (
+          <span className="note note-ok">
+            <MailIcon size={14} /> נשלח במייל
+          </span>
+        )}
+        {(row.status === "charged" || row.status === "sent") && row.printed_at && (
+          <span className="note note-ok" title={formatShortDateTime(row.printed_at)}>
+            <PrinterIcon size={14} /> נשלח למדפסת
+          </span>
+        )}
+        {(row.status === "charged" || row.status === "sent") && !row.printed_at && row.print_error && (
+          <span className="note note-bad">{row.print_error}</span>
+        )}
         {row.status === "pending" && !row.client.has_card_token && (
           <span className="note note-warn">
             <AlertIcon size={14} /> אין כרטיס שמור
@@ -405,6 +440,8 @@ function AmountCell({ row, onSaved }: { row: Charge; onSaved: () => void }) {
 
 function RowActions({ row, onChanged }: { row: Charge; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
+  const wa = useWhatsApp();
+  const [warnNoWhatsApp, setWarnNoWhatsApp] = useState(false);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -418,23 +455,56 @@ function RowActions({ row, onChanged }: { row: Charge; onChanged: () => void }) 
     }
   };
 
-  const chargeOne = () =>
+  const chargeOne = () => {
+    // The invoice goes to the teacher by itself after the charge, but only through a linked WhatsApp.
+    if (row.client.auto_whatsapp && wa && !wa.linked) setWarnNoWhatsApp(true);
+    else doCharge();
+  };
+
+  const doCharge = () =>
     run(async () => {
       if (row.status === "failed" && row.error?.includes("לא ידוע")) {
         if (!window.confirm("ייתכן שהחיוב הקודם עבר. בדקתם ב-Grow שהגן לא חויב?")) return;
       }
       const result = await api.chargeOne(row.id);
       if (result.status === "charged") toast(`${row.client.name} חויב`);
-      else toast(result.error ?? "החיוב נכשל", "error");
+      // A failure pops up as a charge alert, like the ones from "charge all".
+      else if (!reportCharges([result])) toast(result.error ?? "החיוב נכשל", "error");
     });
 
   switch (row.status) {
     case "pending":
     case "failed":
       return (
-        <button className="btn btn-sm" disabled={busy || !row.amount} onClick={chargeOne}>
-          {busy ? "מחייב…" : row.status === "failed" ? "חיוב חוזר" : "חיוב"}
-        </button>
+        <>
+          <button className="btn btn-sm" disabled={busy || !row.amount} onClick={chargeOne}>
+            {busy ? "מחייב…" : row.status === "failed" ? "חיוב חוזר" : "חיוב"}
+          </button>
+          {warnNoWhatsApp && (
+            <Modal
+              title={`חיוב ${row.client.name}`}
+              onClose={() => setWarnNoWhatsApp(false)}
+              footer={
+                <>
+                  <button className="btn" onClick={() => setWarnNoWhatsApp(false)}>
+                    ביטול
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setWarnNoWhatsApp(false);
+                      doCharge();
+                    }}
+                  >
+                    חיוב בכל זאת
+                  </button>
+                </>
+              }
+            >
+              <NoWhatsAppWarning />
+            </Modal>
+          )}
+        </>
       );
     case "processing":
       return null;
@@ -443,13 +513,98 @@ function RowActions({ row, onChanged }: { row: Charge; onChanged: () => void }) 
       return (
         <div className="invoice-actions">
           <InvoiceThumb row={row} onChanged={onChanged} />
-          <SendAction row={row} onChanged={onChanged} />
+          <PrintAction row={row} compact />
+          <EmailAction row={row} onChanged={onChanged} compact />
+          <SendAction row={row} onChanged={onChanged} short={!!row.client.email} />
         </div>
       );
   }
 }
 
-/** No invoice image yet: ask Grow again, or upload the owner's own copy (PDF or photo). */
+/** Emails the invoice to the business's Brother printer, which prints it. */
+function PrintAction({ row, compact = false }: { row: Charge; compact?: boolean }) {
+  const [busy, setBusy] = useState(false);
+
+  const print = async () => {
+    setBusy(true);
+    try {
+      await api.printInvoice(row.id);
+      toast(`החשבונית של ${row.client.name} נשלחה למדפסת`);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const label = `הדפסת החשבונית של ${row.client.name}`;
+  return (
+    <button
+      className={compact ? "btn btn-sm btn-print-icon" : "btn"}
+      disabled={busy}
+      onClick={print}
+      aria-label={compact ? label : undefined}
+      title={compact ? "הדפסה" : undefined}
+    >
+      {busy ? <span className="spinner" aria-hidden /> : <PrinterIcon />}
+      {!compact && (busy ? "שולח למדפסת…" : "הדפסה")}
+    </button>
+  );
+}
+
+/** Emails the invoice to the kindergarten, for one that has an address (set on the kindergartens
+ * page). An extra copy: the row's status and its WhatsApp send stay as they are. */
+function EmailAction({ row, onChanged, compact = false }: { row: Charge; onChanged: () => void; compact?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const to = row.client.email;
+  if (!to) return null;
+  const sentTo = row.emailed_to ?? to;
+
+  const send = async () => {
+    if (row.emailed_at && !window.confirm(`החשבונית כבר נשלחה במייל ל-${isolate(sentTo)}. לשלוח שוב?`)) return;
+    setBusy(true);
+    try {
+      await api.emailInvoice(row.id);
+      toast(`החשבונית של ${row.client.name} נשלחה במייל`);
+    } catch (err) {
+      toastError(err);
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
+  };
+
+  const label = row.emailed_at
+    ? `נשלח במייל ל-${isolate(sentTo)}, ${formatShortDateTime(row.emailed_at)}. לחיצה שולחת שוב.`
+    : `שליחת החשבונית במייל ל-${isolate(to)}`;
+  if (compact) {
+    return (
+      <button
+        className={row.emailed_at ? "btn btn-sm btn-print-icon btn-mail is-sent" : "btn btn-sm btn-print-icon btn-mail"}
+        disabled={busy}
+        onClick={send}
+        aria-label={label}
+        title={label}
+      >
+        {busy ? <span className="spinner" aria-hidden /> : <MailIcon />}
+        {row.emailed_at && !busy && (
+          <span className="mail-check" aria-hidden>
+            <CheckIcon size={10} />
+          </span>
+        )}
+      </button>
+    );
+  }
+  return (
+    <button className="btn" disabled={busy} onClick={send} title={label}>
+      {busy ? <span className="spinner" aria-hidden /> : <MailIcon />}
+      {busy ? "שולח מייל…" : row.emailed_at ? "שליחה שוב במייל" : "שליחה במייל"}
+    </button>
+  );
+}
+
+/** No invoice image yet: look again (a link Grow sent, a failed download), or upload the
+ * owner's own copy (PDF or photo). */
 function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void }) {
   const [busy, setBusy] = useState<"fetch" | "upload" | null>(null);
 
@@ -458,7 +613,8 @@ function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void
     try {
       const updated = await api.refreshInvoice(row.id);
       if (updated.has_invoice) toast(`החשבונית של ${row.client.name} הגיעה`);
-      else toast(updated.invoice_error ?? "החשבונית עוד לא הגיעה מ-Grow", "error");
+      // Still waiting is not an error; the text says what's going on.
+      else toast(updated.invoice_error ?? "Grow עוד לא שלח את החשבונית");
     } catch (err) {
       toastError(err);
     } finally {
@@ -509,12 +665,23 @@ function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void
   );
 }
 
+/** A label with a shorter form for phones and tablets (`short`), where a row with the email button has less room. */
+function Label({ long, short }: { long: string; short?: string | false }) {
+  if (!short) return <>{long}</>;
+  return (
+    <>
+      <span className="label-long">{long}</span>
+      <span className="label-short">{short}</span>
+    </>
+  );
+}
+
 /** Send from the business's WhatsApp when it is linked; otherwise the phone's share sheet (/send). */
-function SendAction({ row, onChanged }: { row: Charge; onChanged: () => void }) {
+function SendAction({ row, onChanged, short = false }: { row: Charge; onChanged: () => void; short?: boolean }) {
   const wa = useWhatsApp();
   const [busy, setBusy] = useState(false);
 
-  if (row.status === "sent") return <SentLabel />;
+  if (row.status === "sent") return <SentLabel short={short} />;
   if (row.wa_state === "queued" || row.wa_state === "sending") {
     return (
       <span className="sending-label">
@@ -522,7 +689,7 @@ function SendAction({ row, onChanged }: { row: Charge; onChanged: () => void }) 
       </span>
     );
   }
-  if (!wa?.linked) return <WhatsAppLink id={row.id} />;
+  if (!wa?.linked) return <WhatsAppLink id={row.id} short={short} />;
 
   const send = async () => {
     setBusy(true);
@@ -538,23 +705,28 @@ function SendAction({ row, onChanged }: { row: Charge; onChanged: () => void }) 
 
   return (
     <button className="btn btn-sm btn-whatsapp" disabled={busy} onClick={send}>
-      <WhatsAppIcon /> {row.wa_state === "failed" ? "שליחה חוזרת" : "שליחה בוואטסאפ"}
+      <WhatsAppIcon />{" "}
+      {row.wa_state === "failed" ? (
+        <Label long="שליחה חוזרת" short={short && "שוב"} />
+      ) : (
+        <Label long="שליחה בוואטסאפ" short={short && "וואטסאפ"} />
+      )}
     </button>
   );
 }
 
-function SentLabel() {
+function SentLabel({ short = false }: { short?: boolean }) {
   return (
     <span className="sent-label">
-      <CheckIcon /> תמונת החשבונית נשלחה
+      <CheckIcon /> <Label long="תמונת החשבונית נשלחה" short={short && "נשלח בוואטסאפ"} />
     </span>
   );
 }
 
-function WhatsAppLink({ id }: { id: number }) {
+function WhatsAppLink({ id, short = false }: { id: number; short?: boolean }) {
   return (
     <Link className="btn btn-sm btn-whatsapp" to={`/send/${id}`}>
-      <WhatsAppIcon /> שליחה בוואטסאפ
+      <WhatsAppIcon /> <Label long="שליחה בוואטסאפ" short={short && "וואטסאפ"} />
     </Link>
   );
 }
@@ -577,6 +749,8 @@ function InvoiceThumb({ row, onChanged }: { row: Charge; onChanged: () => void }
               <a className="btn" href={api.invoiceUrl(row.id, row.invoice_key)} download={fileName}>
                 הורדה
               </a>
+              <PrintAction row={row} />
+              <EmailAction row={row} onChanged={onChanged} />
               <SendAction row={row} onChanged={onChanged} />
             </>
           }
@@ -588,14 +762,32 @@ function InvoiceThumb({ row, onChanged }: { row: Charge; onChanged: () => void }
   );
 }
 
+/** Shown before a charge while WhatsApp is not linked: the invoices would not reach the teachers. */
+function NoWhatsAppWarning() {
+  return (
+    <div className="note note-warn block wa-warning">
+      <strong>שימו לב: הוואטסאפ לא מחובר לאתר.</strong>
+      <span>
+        אחרי החיוב החשבונית אמורה להישלח לבד לגננת מהוואטסאפ של העסק, אבל בלי חיבור היא לא תצא. אפשר לחבר עכשיו, או
+        לחייב ולשלוח אחר כך.
+      </span>
+      <button type="button" className="btn btn-sm btn-whatsapp" onClick={openWhatsAppModal}>
+        <WhatsAppIcon /> חיבור וואטסאפ
+      </button>
+    </div>
+  );
+}
+
 function ConfirmChargeAll({
   data,
   chargeable,
+  noWhatsApp,
   onCancel,
   onConfirm,
 }: {
   data: MonthData;
   chargeable: Charge[];
+  noWhatsApp: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -612,7 +804,7 @@ function ConfirmChargeAll({
             ביטול
           </button>
           <button className="btn btn-primary" onClick={onConfirm}>
-            חיוב {formatMoney(total)}
+            {noWhatsApp ? "חיוב בכל זאת" : "חיוב"} {formatMoney(total)}
           </button>
         </>
       }
@@ -620,6 +812,7 @@ function ConfirmChargeAll({
       <p className="lead">
         {chargeable.length} גנים יחויבו עכשיו לחודש {monthLabel(data.month)}, בסך הכל <strong>{formatMoney(total)}</strong>.
       </p>
+      {noWhatsApp && <NoWhatsAppWarning />}
       {noAmount.length > 0 && (
         <p className="note note-warn block">
           ל-{noAmount.length} גנים אין סכום, ולכן הם לא יחויבו: {noAmount.map((r) => r.client.name).join(", ")}

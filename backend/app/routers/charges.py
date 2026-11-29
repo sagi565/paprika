@@ -1,10 +1,10 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, contains_eager, joinedload
 
 from ..auth import require_auth
@@ -12,6 +12,7 @@ from ..db import get_db
 from ..models import Charge, ChargeStatus, Client, InvoiceImage, WhatsAppSession
 from ..schemas import (
     MONTH_PATTERN,
+    ChargeAlerts,
     ChargeDetail,
     ChargeOut,
     ChargeUpdate,
@@ -20,7 +21,7 @@ from ..schemas import (
     SentUpdate,
     StartedOut,
 )
-from ..services import billing, invoices, whatsapp
+from ..services import billing, invoice_email, invoices, printer, relay, whatsapp
 
 router = APIRouter(tags=["charges"], dependencies=[Depends(require_auth)])
 
@@ -59,7 +60,7 @@ def get_month(month: Month, db: Session = Depends(get_db)):
         select(Charge)
         .join(Charge.client)
         .options(contains_eager(Charge.client))
-        .where(Charge.month == month)
+        .where(Charge.month == month, billing.LISTED)
         .order_by(Client.name)
     ).all()
     out = [ChargeOut.of(r) for r in rows]
@@ -71,6 +72,37 @@ def charge_all(month: Month, background: BackgroundTasks, db: Session = Depends(
     ids = billing.claim_month(db, month)
     background.add_task(billing.process_many, ids)
     return StartedOut(started=len(ids))
+
+
+# A failure older than this doesn't pop up on a device that hasn't shown it yet.
+ALERT_DAYS = 7
+
+
+@router.get("/charge-alerts", response_model=ChargeAlerts)
+def charge_alerts(db: Session = Depends(get_db)):
+    """Recently failed charges and failed WhatsApp sends, for the pop-ups on every open device
+    (each device remembers which it has shown), and how many charges and sends are still running."""
+    since = datetime.now(timezone.utc) - timedelta(days=ALERT_DAYS)
+    failed = db.scalars(
+        select(Charge)
+        .options(joinedload(Charge.client))
+        .where(Charge.status == ChargeStatus.FAILED, Charge.failed_at > since)
+        .order_by(Charge.failed_at)
+    ).all()
+    wa_failed = db.scalars(
+        select(Charge)
+        .options(joinedload(Charge.client))
+        .where(Charge.wa_state == "failed", Charge.wa_failed_at > since)
+        .order_by(Charge.wa_failed_at)
+    ).all()
+    processing = db.scalar(select(func.count()).where(Charge.status == ChargeStatus.PROCESSING))
+    sending = db.scalar(select(func.count()).where(Charge.wa_state.in_(("queued", "sending"))))
+    return ChargeAlerts(
+        processing=processing or 0,
+        sending=sending or 0,
+        failed=[ChargeOut.of(ch) for ch in failed],
+        wa_failed=[ChargeOut.of(ch) for ch in wa_failed],
+    )
 
 
 @router.get("/charges/{charge_id}", response_model=ChargeDetail)
@@ -140,6 +172,7 @@ async def upload_invoice(charge_id: int, file: UploadFile, db: Session = Depends
     ch.invoice_error = None
     if ch.wa_state == "failed":
         ch.wa_state, ch.wa_error = None, None
+    await run_in_threadpool(billing.invoice_arrived, db, ch, png)
     db.commit()
     return ChargeOut.of(_load(db, charge_id))
 
@@ -166,6 +199,45 @@ def send_whatsapp_all(month: Month, background: BackgroundTasks, db: Session = D
     if ids:
         background.add_task(whatsapp.send_many, ids)
     return StartedOut(started=len(ids))
+
+
+@router.post("/charges/{charge_id}/print", status_code=status.HTTP_204_NO_CONTENT)
+def print_invoice(charge_id: int, db: Session = Depends(get_db)):
+    """Email the invoice to the business's Brother printer, which prints it."""
+    ch = _load(db, charge_id)
+    img = _invoice(db, charge_id)
+    try:
+        printer.send_to_printer(
+            img.image,
+            filename=f"invoice-{ch.month}-{ch.id}.pdf",
+            subject=f"חשבונית {ch.client.name} {ch.month}",
+        )
+    except relay.RelayError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
+    # Counts as this charge's print: an automatic print that hasn't happened yet is not needed.
+    ch.printed_at, ch.print_error = datetime.now(timezone.utc), None
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/charges/{charge_id}/email", response_model=ChargeOut)
+def email_invoice(charge_id: int, db: Session = Depends(get_db)):
+    """Email the invoice to the kindergarten's address. An extra copy: the row's status (and its
+    WhatsApp send) stay as they are."""
+    ch = _load(db, charge_id)
+    if ch.status not in DONE:
+        raise HTTPException(status.HTTP_409_CONFLICT, "אפשר לשלוח חשבונית רק אחרי חיוב")
+    to = ch.client.email
+    if not to:
+        raise HTTPException(status.HTTP_409_CONFLICT, "לגן הזה אין כתובת מייל. מוסיפים אותה בדף הגנים.")
+    img = _invoice(db, charge_id)
+    try:
+        invoice_email.send(ch, img.image, to)
+    except relay.RelayError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
+    ch.emailed_at, ch.emailed_to = datetime.now(timezone.utc), to
+    db.commit()
+    return ChargeOut.of(_load(db, charge_id))
 
 
 def _require_whatsapp(db: Session) -> None:

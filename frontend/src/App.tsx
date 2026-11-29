@@ -2,12 +2,13 @@ import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes } from "react-router-dom";
 import { api, UNAUTHORIZED_EVENT, type Me } from "./api";
 import { Brand } from "./components/Brand";
+import { ChargeAlerts } from "./components/ChargeAlerts";
 import { FingerprintIcon, GroupIcon, HomeIcon, LogoutIcon, ReceiptIcon, WhatsAppIcon } from "./components/icons";
 import { PasskeysModal } from "./components/PasskeysModal";
 import { Toaster } from "./components/toast";
 import { WakeNotice } from "./components/WakeNotice";
 import { WhatsAppModal } from "./components/WhatsAppModal";
-import { useWhatsApp } from "./whatsapp";
+import { OPEN_WHATSAPP_EVENT, useWhatsApp } from "./whatsapp";
 import { Billing } from "./pages/Billing";
 import { Clients } from "./pages/Clients";
 import { Home } from "./pages/Home";
@@ -18,6 +19,11 @@ function Layout({ me, onLogout, children }: { me: Me; onLogout: () => void; chil
   const [showPasskeys, setShowPasskeys] = useState(false);
   const [showWhatsApp, setShowWhatsApp] = useState(false);
   const wa = useWhatsApp();
+  useEffect(() => {
+    const open = () => setShowWhatsApp(true);
+    window.addEventListener(OPEN_WHATSAPP_EVENT, open);
+    return () => window.removeEventListener(OPEN_WHATSAPP_EVENT, open);
+  }, []);
   return (
     <>
       {me.grow_mode === "mock" && (
@@ -62,6 +68,7 @@ function Layout({ me, onLogout, children }: { me: Me; onLogout: () => void; chil
       </header>
       {showPasskeys && <PasskeysModal onClose={() => setShowPasskeys(false)} />}
       {showWhatsApp && <WhatsAppModal onClose={() => setShowWhatsApp(false)} />}
+      <ChargeAlerts />
       <main className="page">{children}</main>
       <nav className="tabbar" aria-label="ניווט">
         <NavLink to="/" end>

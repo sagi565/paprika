@@ -15,6 +15,10 @@ export interface ClientInput {
   address: string | null;
   notes: string | null;
   active: boolean;
+  /** Every invoice of this kindergarten is sent to the business's printer as soon as it arrives. */
+  auto_print: boolean;
+  /** ...and on WhatsApp to the kindergarten's phone (on by default). */
+  auto_whatsapp: boolean;
 }
 
 export interface Client extends ClientInput {
@@ -28,7 +32,10 @@ export interface ClientBrief {
   name: string;
   contact_name: string | null;
   phone: string;
+  email: string | null;
   active: boolean;
+  auto_print: boolean;
+  auto_whatsapp: boolean;
   has_card_token: boolean;
 }
 
@@ -44,7 +51,17 @@ export interface Charge {
   /** Direct WhatsApp send from the business's number. */
   wa_state: "queued" | "sending" | "failed" | null;
   wa_error: string | null;
+  /** When the last WhatsApp send failed; each failure pops up once per device. */
+  wa_failed_at: string | null;
   grow_transaction_id: string | null;
+  /** When the last attempt failed; each failure pops up once per device. */
+  failed_at: string | null;
+  /** Last time the invoice was emailed to the kindergarten (an extra copy; the status stays). */
+  emailed_at: string | null;
+  emailed_to: string | null;
+  /** Automatic print (the kindergarten's auto_print): when it was sent to the printer, or why not. */
+  printed_at: string | null;
+  print_error: string | null;
   charged_at: string | null;
   sent_at: string | null;
   updated_at: string;
@@ -71,6 +88,16 @@ export interface MonthData {
   month: string;
   rows: Charge[];
   summary: MonthSummary;
+}
+
+/** Recently failed charges, and how many are still running. */
+export interface ChargeAlerts {
+  processing: number;
+  /** WhatsApp sends queued or on their way. */
+  sending: number;
+  failed: Charge[];
+  /** Charged rows whose last WhatsApp send failed. */
+  wa_failed: Charge[];
 }
 
 export interface MonthRevenue {
@@ -213,6 +240,7 @@ export const api = {
   dashboard: (months: number) => request<Dashboard>(`/dashboard?months=${months}`),
   month: (month: string) => request<MonthData>(`/months/${month}/charges`),
   chargeAll: (month: string) => request<{ started: number }>(`/months/${month}/charge-all`, json("POST")),
+  chargeAlerts: () => request<ChargeAlerts>("/charge-alerts"),
   charge: (id: number) => request<ChargeDetail>(`/charges/${id}`),
   updateAmount: (id: number, amount: number | null) => request<Charge>(`/charges/${id}`, json("PATCH", { amount })),
   chargeOne: (id: number) => request<Charge>(`/charges/${id}/charge`, json("POST")),
@@ -225,6 +253,10 @@ export const api = {
   markSent: (id: number, sent: boolean) => request<Charge>(`/charges/${id}/sent`, json("POST", { sent })),
   sendWhatsApp: (id: number) => request<Charge>(`/charges/${id}/whatsapp`, json("POST")),
   sendWhatsAppAll: (month: string) => request<{ started: number }>(`/months/${month}/whatsapp-all`, json("POST")),
+  /** Emails the invoice to the business's Brother printer. */
+  printInvoice: (id: number) => request<void>(`/charges/${id}/print`, json("POST")),
+  /** Emails the invoice to the kindergarten's address. */
+  emailInvoice: (id: number) => request<Charge>(`/charges/${id}/email`, json("POST")),
 
   whatsapp: () => request<WhatsAppStatus>("/whatsapp"),
   whatsappLink: (method: "qr" | "code", phone?: string) =>

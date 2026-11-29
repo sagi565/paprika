@@ -31,6 +31,12 @@ class Client(Base):
     address: Mapped[str | None] = mapped_column(String(300))
     notes: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(default=True)
+    # Print every invoice of this kindergarten on the business's printer as soon as it arrives
+    # (services/billing.auto_print).
+    auto_print: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # Send every invoice of this kindergarten on WhatsApp to its phone as soon as it arrives
+    # (services/whatsapp.auto_send). On by default.
+    auto_whatsapp: Mapped[bool] = mapped_column(default=True, server_default="true")
     # Grow card token. Never sent to the browser.
     grow_card_token: Mapped[str | None] = mapped_column(String(200))
     # When the owner confirmed the kindergarten agreed to keep its card for future charges.
@@ -74,6 +80,20 @@ class Charge(Base):
     wa_state: Mapped[str | None] = mapped_column(String(20))
     wa_error: Mapped[str | None] = mapped_column(Text)
     wa_message_id: Mapped[str | None] = mapped_column(String(100))
+    # When the last WhatsApp send failed. Each failure pops up once on every open device (keyed by it).
+    wa_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the automatic send (clients.auto_whatsapp) was queued: once per charge.
+    wa_auto_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the last attempt failed. Each failure pops up once on every open device (keyed by it).
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last time the invoice was emailed to the kindergarten, and to which address. Separate from
+    # the WhatsApp send: email is an extra copy, so it doesn't change the row's status.
+    emailed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    emailed_to: Mapped[str | None] = mapped_column(String(200))
+    # Automatic print (clients.auto_print): when the invoice was sent to the printer, or why it
+    # wasn't. Done once per charge, whichever way the invoice arrived.
+    printed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    print_error: Mapped[str | None] = mapped_column(Text)
     charged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

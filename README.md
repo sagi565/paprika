@@ -39,25 +39,49 @@ enabling the fingerprint again. Browsers allow passkeys only over HTTPS or on `l
 2. **חיובים** – pick the month, type each kindergarten's amount, press
    **חיוב כל הגנים**. Rows are claimed atomically (`pending/failed → processing`) so
    nothing is charged twice; the page refreshes while the charges run.
+   A charge that fails pops up an alert with the kindergarten and Grow's reason: at the side of
+   the screen on a computer, across the top on a phone. It follows a running "charge all" on every
+   page, and when the site opens it shows failures from the last 7 days that this device hasn't
+   shown yet (each device remembers which it showed, keyed by `charges.failed_at`).
 3. After a successful charge the invoice is fetched and stored as one PNG (see **Invoices**).
    Click the thumbnail to see it; **הורדה** saves it.
-4. **שליחה בוואטסאפ** sends the image straight from the business's own WhatsApp to the
-   kindergarten's phone, once WhatsApp is linked (**וואטסאפ** in the top bar, see below).
+4. Once WhatsApp is linked (**וואטסאפ** in the top bar, see below), each invoice is sent by itself,
+   as soon as it arrives after the charge, from the business's own WhatsApp to the kindergarten's
+   phone (`clients.auto_whatsapp`, on by default; untick **שליחה אוטומטית בוואטסאפ** on the
+   kindergarten's card to stop it; once per charge, `charges.wa_auto_at`). A send that fails, for
+   example because WhatsApp is not linked, pops up like a failed charge, with a button that opens
+   the link dialog; charging while WhatsApp is not linked warns first.
+   **שליחה בוואטסאפ** sends the image by hand the same way.
    **שליחת כל החשבוניות** sends the whole month, a few seconds apart. A sent row becomes
    **נשלח**; a failed one shows why and offers **שליחה חוזרת**.
    Without a linked WhatsApp, the button opens the send page instead: on a phone over HTTPS
    it opens the share sheet with the image attached; otherwise download + open chat.
+5. **הדפסה** (next to the invoice, and in its preview) emails the invoice as an A4 PDF to the
+   business's Brother printer (Brother Email Print). The mail leaves from the owner's Gmail through
+   a Google Apps Script ([tools/print-relay.gs](tools/print-relay.gs)), since Render's free plan
+   blocks SMTP; the printer's address is fixed in that script. Setup: DEPLOY.md, section 7.
+   A kindergarten with **הדפסה אוטומטית** ticked on its card (in **גנים**, when adding or editing it)
+   needs no button: its invoice goes to the printer by itself as soon as it arrives after a charge
+   (`clients.auto_print`; once per charge, `charges.printed_at`). The row then shows **נשלח למדפסת**,
+   or the reason the send failed.
+6. A kindergarten with an email address (optional, on its card in **גנים**) gets an email button
+   next to the invoice: it sends the invoice as an A4 PDF to that address, through the same Gmail
+   script (version 2 or later). It is an extra copy: the row's status and its WhatsApp send stay as
+   they are. An emailed row shows **נשלח במייל**, and sending again asks first.
 
 ## Invoices
 
-Grow documents an invoice link only through a notification (`invoiceNotifyUrl` / the
-dashboard's "invoice created" webhook), not for token charges. So the site tries, in order:
+For a token charge, Grow gives the invoice link only in its dashboard's "invoice created"
+webhook, which Grow's support turns on (see [DEPLOY.md](DEPLOY.md)). There is nothing to ask
+Grow for: `createTransactionWithToken` takes no `invoiceNotifyUrl` in Grow's docs, and
+`getTransactionInfo` has no invoice field and answers token charges with error 716. So:
 
-1. Grow's notification, kept in `grow_invoice_notices` even when it arrives before our
+1. Grow's notification is kept in `grow_invoice_notices` even when it arrives before our
    charge request has returned, and matched by `transactionId`, `transactionCode` or `asmachta`.
-2. `getTransactionInfo` for the charge (the fields it returns are logged, so they can be checked).
-3. A background check repeats this every 3 minutes for the first hour, then every 30 minutes,
-   for two weeks. **הבאת חשבונית** runs it at once.
+2. A background check looks again every 3 minutes for the first hour, then every 30 minutes,
+   for two weeks: it picks up a notification matched late and retries a download that failed.
+   **הבאת חשבונית** runs it at once. It never calls Grow.
+3. Grow's sandbox has sent no invoice notification so far, so a sandbox charge waits for **העלאה**.
 
 The link is turned into a picture: a PDF or image is converted; a web page is searched for its
 PDF, and otherwise printed by headless Chromium. If Grow's invoice never comes, **העלאה** takes
@@ -90,9 +114,9 @@ note to check Grow before charging again.
 | Monthly charge | `createTransactionWithToken`, `paymentType=2`, with only `transactionUniqueIdentifier` (kept across a retry after an unknown outcome, so Grow refuses to charge twice; on error 1010 the earlier attempt is looked up) |
 | Invoice | Grow posts `invoiceUrl` to `/api/grow/invoice-notify`; the PDF/image is turned into the PNG sent on WhatsApp |
 
-Webhook URLs carry `?key=GROW_WEBHOOK_KEY`. Still to confirm with Grow: whether token
-charges send `invoiceNotifyUrl` invoices, and whether `getTransactionInfo` returns the
-invoice link for them (the server log line `getTransactionInfo … fields:` shows what it returns).
+Webhook URLs carry `?key=GROW_WEBHOOK_KEY`; the access log shows it as `key=***`.
+Still to confirm with Grow: that token charges get an invoice automatically, and that the
+"invoice created" webhook is sent for them.
 
 Docs: https://developers.grow.business
 
