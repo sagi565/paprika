@@ -77,6 +77,25 @@ def document_to_png(data: bytes) -> bytes:
     return buf.getvalue()
 
 
+def _is_document(data: bytes) -> bool:
+    if data[:5] == b"%PDF-":
+        return True
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.verify()
+    except Exception:
+        return False
+    return True
+
+
+def document_text(data: bytes) -> str:
+    """The text of a PDF (every page). An image has none: ""."""
+    if data[:5] != b"%PDF-":
+        return ""
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return "\n".join(page.get_text() for page in doc)
+
+
 def source_to_png(source: InvoiceSource) -> bytes:
     if source.data is not None:
         return document_to_png(source.data)
@@ -96,8 +115,12 @@ def _get(url: str) -> httpx.Response:
 
 
 def url_to_png(url: str) -> bytes:
-    """Grow's invoice link: a PDF or image is converted; a web page is searched for its PDF,
-    and otherwise opened in a headless browser and printed, which gives the same picture."""
+    return document_to_png(fetch_document(url))
+
+
+def fetch_document(url: str) -> bytes:
+    """Grow's invoice link as a PDF or an image: a PDF or image is returned as is; a web page is
+    searched for its PDF, and otherwise opened in a headless browser and printed to PDF."""
     try:
         res = _get(url)
     except httpx.HTTPStatusError as exc:
@@ -105,19 +128,21 @@ def url_to_png(url: str) -> bytes:
             raise
         # Some sites refuse plain downloads but serve a real browser.
         log.info("Invoice link refused a download (%s); opening it in Chromium", exc.response.status_code)
-        return pdf_to_png(print_page(url))
-    try:
-        return document_to_png(res.content)
-    except NotADocument:
-        pass
+        return print_page(url)
+    if _is_document(res.content):
+        return res.content
     page_url = str(res.url)
     for link in _PDF_LINK.findall(res.text)[:5]:
         pdf_url = urljoin(page_url, html.unescape(link))
         try:
-            return document_to_png(_get(pdf_url).content)
+            data = _get(pdf_url).content
         except Exception as exc:
             log.info("Invoice page link %s is not the document: %s", pdf_url, exc)
-    return pdf_to_png(print_page(page_url))
+            continue
+        if _is_document(data):
+            return data
+        log.info("Invoice page link %s is not the document", pdf_url)
+    return print_page(page_url)
 
 
 def print_page(url: str) -> bytes:

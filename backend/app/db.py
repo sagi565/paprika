@@ -47,6 +47,7 @@ NEW_COLUMNS = (
     "ALTER TABLE charges ADD COLUMN IF NOT EXISTS wa_failed_at TIMESTAMPTZ",
     "ALTER TABLE charges ADD COLUMN IF NOT EXISTS wa_auto_at TIMESTAMPTZ",
     "ALTER TABLE clients ADD COLUMN IF NOT EXISTS card_error TEXT",
+    "ALTER TABLE grow_invoice_notices ADD COLUMN IF NOT EXISTS document_text TEXT",
 )
 
 

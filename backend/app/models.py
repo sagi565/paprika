@@ -132,6 +132,9 @@ class GrowInvoiceNotice(Base):
     invoice_url: Mapped[str] = mapped_column(Text)
     charge_id: Mapped[int | None] = mapped_column(ForeignKey("charges.id", ondelete="SET NULL"), index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # The invoice's text, read once from its PDF, to match it by what is printed on it (amount,
+    # month, phone or name) when no identifier matches. "" when the document has no text.
+    document_text: Mapped[str | None] = mapped_column(Text)
 
 
 class WhatsAppSession(Base):

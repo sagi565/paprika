@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +21,7 @@ from .grow import (
     ChargeResult,
     CustomerInfo,
     InvoiceNotReady,
+    clean,
     dump_raw,
     get_gateway,
 )
@@ -233,23 +235,129 @@ def match_charge(db: Session, refs: set[str]) -> Charge | None:
 
 
 def _apply_notice(db: Session, ch: Charge, raw: dict) -> None:
-    """An invoice notification that came before the charge was saved (Grow can be that fast)."""
+    """The invoice notification that belongs to this charge, if one came: by its identifiers, or,
+    when none matches, by what is printed on the invoice.
+
+    Grow's "invoice created" webhook names a token charge only by an encoded transactionCode
+    (e.g. "daFMyGnTDh0rYZxv3D1Mqw==") that appears nowhere else, so for those the identifiers never
+    match. The notification may also come before the charge was saved (Grow can be that fast)."""
     refs = charge_refs(ch, raw)
-    notices = db.scalars(
-        select(GrowInvoiceNotice)
-        .where(
-            or_(GrowInvoiceNotice.charge_id == ch.id, GrowInvoiceNotice.charge_id.is_(None)),
-            GrowInvoiceNotice.received_at > _now() - timedelta(days=NOTICE_MATCH_DAYS),
+    notices = list(
+        db.scalars(
+            select(GrowInvoiceNotice)
+            .where(
+                or_(GrowInvoiceNotice.charge_id == ch.id, GrowInvoiceNotice.charge_id.is_(None)),
+                GrowInvoiceNotice.received_at > _now() - timedelta(days=NOTICE_MATCH_DAYS),
+            )
+            .order_by(GrowInvoiceNotice.id.desc())
         )
-        .order_by(GrowInvoiceNotice.id.desc())
     )
     for notice in notices:
         if notice.charge_id == ch.id or refs & set(notice.refs.split()):
-            notice.charge_id = ch.id
-            raw["invoice_url"] = notice.invoice_url
-            if notice.invoice_number:
-                raw["invoice_number"] = notice.invoice_number
+            _use_notice(ch, notice, raw)
             return
+    if ch.invoice_image:
+        return
+    unmatched = [n for n in notices if n.charge_id is None]
+    read_notice_documents(db, unmatched)
+    for notice in unmatched:
+        owner = document_owner(db, notice.document_text)
+        if owner is not None and owner.id == ch.id:
+            log.info("Invoice %s matched to charge %s by its contents", notice.invoice_number, ch.id)
+            _use_notice(ch, notice, raw)
+            return
+
+
+def _use_notice(ch: Charge, notice: GrowInvoiceNotice, raw: dict) -> None:
+    notice.charge_id = ch.id
+    raw["invoice_url"] = notice.invoice_url
+    if notice.invoice_number:
+        raw["invoice_number"] = notice.invoice_number
+
+
+def read_notice_documents(db: Session, notices: list[GrowInvoiceNotice]) -> None:
+    """Download each notice's invoice once and keep its text. A failed download is tried again
+    next time. Commits, so a later failure in the caller doesn't throw the texts away."""
+    changed = False
+    for notice in notices:
+        if notice.document_text is not None:
+            continue
+        try:
+            notice.document_text = invoices.document_text(invoices.fetch_document(notice.invoice_url))
+            changed = True
+        except Exception as exc:
+            log.warning("Could not read invoice %s (%s): %s", notice.invoice_number, notice.invoice_url, exc)
+    if changed:
+        db.commit()
+
+
+_WORD = re.compile(r"\w+")
+
+
+def _has_number(text: str, value: str) -> bool:
+    """`value` stands alone in the text (so 1.00 is not found inside 11.00)."""
+    return re.search(rf"(?<![\d.,]){re.escape(value)}(?![\d])", text) is not None
+
+
+def invoice_matches(ch: Charge, text: str | None) -> bool:
+    """Whether an invoice's text is this charge's: the amount, the month (from the description
+    "פירות וירקות, <month> <year>"), and the kindergarten's phone or name.
+
+    The text is compared as a set of words, because PDF text extraction can turn the order of
+    Hebrew words around ("בדיקה שגיא" for "שגיא בדיקה")."""
+    if not text or not ch.amount:
+        return False
+    words = set(_WORD.findall(text))
+    if not set(month_label(ch.month).split()) <= words:
+        return False
+    if not any(_has_number(text, f"{ch.amount:{fmt}}") for fmt in (".2f", ",.2f")):
+        return False
+    client = ch.client
+    if client.phone and _has_number(text.replace("-", ""), client.phone):
+        return True
+    for name in (client.invoice_name, client.name):
+        name_words = set(_WORD.findall(clean(name)))
+        if name_words and name_words <= words:
+            return True
+    return False
+
+
+def document_owner(db: Session, text: str | None) -> Charge | None:
+    """The one charge still waiting for its invoice that this invoice's text matches. None when
+    no charge, or more than one, matches: an invoice is never given to the wrong kindergarten."""
+    if not text:
+        return None
+    waiting = db.scalars(
+        select(Charge)
+        .options(joinedload(Charge.client))
+        .where(
+            Charge.status.in_(DONE),
+            Charge.invoice_image.is_(None),
+            Charge.charged_at > _now() - timedelta(days=NOTICE_MATCH_DAYS),
+            Charge.id.not_in(
+                select(GrowInvoiceNotice.charge_id).where(GrowInvoiceNotice.charge_id.is_not(None))
+            ),
+        )
+    ).all()
+    matches = [ch for ch in waiting if invoice_matches(ch, text)]
+    if len(matches) > 1:
+        log.warning("An invoice matches several charges (%s); not attaching it", [ch.id for ch in matches])
+    return matches[0] if len(matches) == 1 else None
+
+
+def match_notice_by_contents(notice_id: int) -> None:
+    """For background tasks: an invoice notification no charge's identifiers matched. Read the
+    invoice and give it to the charge it was printed for."""
+    with SessionLocal() as db:
+        notice = db.get(GrowInvoiceNotice, notice_id)
+        if notice is None or notice.charge_id is not None:
+            return
+        read_notice_documents(db, [notice])
+        owner = document_owner(db, notice.document_text)
+        if owner is None:
+            log.info("Invoice %s matches no charge waiting for one", notice.invoice_number)
+            return
+        attach_invoice(db, owner)
 
 
 def attach_invoice(db: Session, ch: Charge) -> None:

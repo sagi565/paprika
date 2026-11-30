@@ -206,8 +206,11 @@ async def grow_invoice_notify(
         db.add(notice)
         ch = billing.match_charge(db, refs)
         if ch is None:
-            log.info("Invoice for a transaction not charged here (yet): %s", notice.refs)
+            # The usual case for a token charge: Grow's webhook names it only by an encoded
+            # transactionCode. Read the invoice and match it by what is printed on it.
+            log.info("No charge has this invoice's identifiers (%s); matching by its contents", notice.refs)
             db.commit()
+            background.add_task(billing.match_notice_by_contents, notice.id)
             continue
         notice.charge_id = ch.id
         raw = json.loads(ch.grow_payload or "{}")
