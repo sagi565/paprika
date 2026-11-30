@@ -9,11 +9,13 @@
  * (Execute as: Me, Who has access: Anyone). After changing it: Deploy → Manage deployments →
  * Edit → Version: New version, or the web app keeps running the old version.
  *
- * Prints go only to the printer's address below. An email goes to exactly one address per
- * request; only the site knows the secret, so nobody else can send mail through this script.
+ * A print is an email with only the PDF: no subject and no text, since the printer prints the
+ * email's text too. Prints go only to the printer's address below. An email goes to exactly one
+ * address per request; only the site knows the secret, so nobody else can send mail through
+ * this script.
  */
 
-const VERSION = 2;
+const VERSION = 3;
 const PRINTER = 'gil9526@print.brother.com';
 const SECRET = 'paste PRINT_RELAY_SECRET from Render here';
 // One plain address: no lists, no names.
@@ -30,12 +32,7 @@ function doPost(e) {
     }
     if (req.action === 'email') return reply(emailInvoice(req));
 
-    MailApp.sendEmail({
-      to: PRINTER,
-      subject: String(req.subject || 'חשבונית'),
-      body: ' ',
-      attachments: [pdfBlob(req.pdf, req.filename)],
-    });
+    printPdf(pdfBlob(req.pdf, req.filename));
     return reply({ ok: true });
   } catch (err) {
     return reply({ ok: false, error: String(err && err.message ? err.message : err) });
@@ -62,11 +59,15 @@ function pdfBlob(base64, filename) {
   return Utilities.newBlob(Utilities.base64Decode(base64), 'application/pdf', name);
 }
 
+/** The printer prints the email's subject and text as well, so a print carries only the PDF. */
+function printPdf(pdf) {
+  MailApp.sendEmail({ to: PRINTER, subject: '', body: '', attachments: [pdf] });
+}
+
 /** Run once from the editor (choose testPrint, then Run) to grant permission and print a test page. */
 function testPrint() {
   const html = '<h1 style="font-family:sans-serif">Paprika – test print</h1>';
-  const pdf = Utilities.newBlob(html, 'text/html', 'test.html').getAs('application/pdf').setName('test.pdf');
-  MailApp.sendEmail({ to: PRINTER, subject: 'Paprika test print', body: ' ', attachments: [pdf] });
+  printPdf(Utilities.newBlob(html, 'text/html', 'test.html').getAs('application/pdf').setName('test.pdf'));
 }
 
 function reply(obj) {
