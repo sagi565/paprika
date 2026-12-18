@@ -495,7 +495,7 @@ function AmountCell({ row, vatPercent, onSaved }: { row: Charge; vatPercent: num
   const goodsNow = typedGoods ?? 0;
   const total = (typedProduce ?? 0) + goodsNow;
   return (
-    <div className="amount-parts">
+    <div className="amount-parts amount-edit">
       {field("פירות וירקות", produce, setProduce, "פירות וירקות")}
       {field(
         <>

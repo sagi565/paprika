@@ -90,6 +90,8 @@ function Layout({ me, onLogout, children }: { me: Me; onLogout: () => void; chil
 
 export default function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
+  // Right after "logout" the login page waits for a tap instead of asking for the fingerprint.
+  const [loggedOut, setLoggedOut] = useState(false);
 
   useEffect(() => {
     api.me().then(setMe, () => setMe(null));
@@ -100,7 +102,13 @@ export default function App() {
 
   const logout = async () => {
     await api.logout().catch(() => undefined);
+    setLoggedOut(true);
     setMe(null);
+  };
+
+  const login = (user: Me) => {
+    setLoggedOut(false);
+    setMe(user);
   };
 
   if (me === undefined) {
@@ -115,7 +123,7 @@ export default function App() {
   return (
     <>
       {me === null ? (
-        <Login onLogin={setMe} />
+        <Login onLogin={login} autoFingerprint={!loggedOut} />
       ) : (
         <BrowserRouter>
           <Routes>

@@ -2659,6 +2659,37 @@ label.btn.is-disabled {
   .amount-input input {
     font-size: 18px;
   }
+  /* Rows still to charge: the two amounts side by side across the card. A pending row has no time. */
+  .billing-grid .row-pending {
+    grid-template-areas:
+      "name status"
+      "amount amount"
+      "actions actions";
+  }
+  .billing-grid .row-pending .c-date {
+    display: none;
+  }
+  .billing-grid .row-failed {
+    grid-template-areas:
+      "name status"
+      "amount amount"
+      ". date"
+      "actions actions";
+  }
+  .amount-edit {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end; /* a label that wraps to two lines keeps the boxes level */
+    gap: 8px 10px;
+    width: 100%;
+  }
+  .amount-edit .amount-input {
+    width: 100%;
+    max-width: none;
+  }
+  .amount-edit .amount-split {
+    grid-column: 1 / -1;
+  }
   .clients-grid .grid-row {
     grid-template-columns: 1fr auto;
     grid-template-areas:

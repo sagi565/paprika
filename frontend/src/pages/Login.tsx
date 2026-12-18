@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, type Me } from "../api";
 import { Brand, Mark } from "../components/Brand";
 import { FingerprintIcon } from "../components/icons";
@@ -13,7 +13,8 @@ import {
   thisDevicePasskey,
 } from "../passkey";
 
-export function Login({ onLogin }: { onLogin: (me: Me) => void }) {
+/** autoFingerprint: ask for the fingerprint as soon as the page opens (not right after "logout"). */
+export function Login({ onLogin, autoFingerprint = true }: { onLogin: (me: Me) => void; autoFingerprint?: boolean }) {
   const supported = passkeysSupported();
   // A device that logs in with its fingerprint starts there; the password is one tap away.
   const [showPassword, setShowPassword] = useState(() => !(supported && thisDevicePasskey()));
@@ -50,6 +51,16 @@ export function Login({ onLogin }: { onLogin: (me: Me) => void }) {
       setBusy(null);
     }
   };
+
+  // On a device that logs in with its fingerprint, the prompt opens by itself. Safari allows one
+  // such prompt per page load without a tap; if the device refuses, the button is still there.
+  // The ref keeps React's development double-run from asking twice.
+  const askedOnOpen = useRef(false);
+  useEffect(() => {
+    if (!autoFingerprint || showPassword || askedOnOpen.current) return;
+    askedOnOpen.current = true;
+    void fingerprintLogin();
+  }, []); // only on opening the page: later changes don't ask again
 
   if (offerFor) return <PasskeyOffer me={offerFor} onDone={onLogin} />;
 
