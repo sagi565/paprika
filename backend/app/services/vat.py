@@ -68,6 +68,13 @@ def parse_percent(wikitext: str) -> Decimal:
     raise VatSourceError("the source no longer states the VAT rate in a known form")
 
 
+def user_agent() -> str:
+    """Wikimedia blocks clients whose User-Agent has no contact (a URL or an email), more so from
+    cloud servers: the site's own address is the contact (https://w.wiki/4wJS)."""
+    contact = settings.public_url.strip().rstrip("/")
+    return f"paprika-billing/1.0 ({contact}; daily VAT rate check)" if contact else "paprika-billing/1.0 (daily VAT rate check)"
+
+
 def fetch_percent() -> Decimal:
     res = httpx.get(
         SOURCE_URL,
@@ -80,7 +87,7 @@ def fetch_percent() -> Decimal:
             "format": "json",
             "formatversion": 2,
         },
-        headers={"User-Agent": "paprika-billing/1.0 (daily VAT rate check)"},
+        headers={"User-Agent": user_agent()},
         timeout=20,
     )
     res.raise_for_status()
