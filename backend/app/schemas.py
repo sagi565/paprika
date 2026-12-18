@@ -88,10 +88,17 @@ class ClientBrief(BaseModel):
     has_card_token: bool
 
 
+def _float(value) -> float | None:
+    return float(value) if value is not None else None
+
+
 class ChargeOut(BaseModel):
     id: int
     month: str
-    amount: float | None
+    amount: float | None  # what is charged: produce_amount + goods_amount
+    produce_amount: float | None  # fruit and vegetables, no VAT
+    goods_amount: float | None  # general products, VAT included
+    vat_percent: float | None  # the VAT rate when it was charged (None before)
     status: str
     error: str | None
     invoice_error: str | None
@@ -116,7 +123,10 @@ class ChargeOut(BaseModel):
         return cls(
             id=ch.id,
             month=ch.month,
-            amount=float(ch.amount) if ch.amount is not None else None,
+            amount=_float(ch.amount),
+            produce_amount=_float(ch.produce_amount),
+            goods_amount=_float(ch.goods_amount),
+            vat_percent=_float(ch.vat_percent),
             status=ch.status,
             error=ch.error,
             invoice_error=ch.invoice_error,
@@ -154,10 +164,20 @@ class MonthSummary(BaseModel):
     sending_count: int  # queued for / in the middle of a direct WhatsApp send
 
 
+class VatOut(BaseModel):
+    """Israel's VAT rate as the daily check last found it (services/vat.py)."""
+
+    percent: float
+    changed_at: datetime | None  # when the rate last changed
+    checked_at: datetime | None  # last check that read the rate
+    stale: bool  # checks have been failing for a while: the rate may be out of date
+
+
 class MonthOut(BaseModel):
     month: str
     rows: list[ChargeOut]
     summary: MonthSummary
+    vat: VatOut
 
 
 class ChargeAlerts(BaseModel):
@@ -171,7 +191,10 @@ class ChargeAlerts(BaseModel):
 
 
 class ChargeUpdate(BaseModel):
-    amount: float | None = Field(default=None, ge=0, le=1_000_000)
+    """The two parts of a month's bill. An empty part is None; the charged amount is their sum."""
+
+    produce_amount: float | None = Field(default=None, ge=0, le=1_000_000)
+    goods_amount: float | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class SentUpdate(BaseModel):

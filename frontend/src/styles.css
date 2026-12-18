@@ -1242,6 +1242,59 @@ textarea {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
+/* Two parts per kindergarten: fruit and vegetables, and general products (VAT included). */
+.amount-parts {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.amount-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.amount-label {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.amount-label small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.amount-split {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.amount-split strong {
+  color: var(--ink);
+}
+.amount-split > span {
+  display: block;
+  white-space: nowrap;
+}
+.vat-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.vat-line strong {
+  color: var(--ink);
+}
+.vat-line.note-warn,
+.vat-line.note-warn strong {
+  color: var(--warn);
+}
+.vat-line svg {
+  vertical-align: -2px;
+}
+
 .amount-input {
   display: inline-flex;
   align-items: center;

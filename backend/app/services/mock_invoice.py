@@ -13,6 +13,8 @@ INK = (31, 29, 26)
 MUTED = (119, 113, 106)
 LINE = (232, 227, 220)
 ACCENT = (181, 65, 44)
+# Grow's productData vatType (services/grow.py).
+VAT_NOTES = {1: "המחיר כולל מע״מ", 2: "המחיר לפני מע״מ", 3: "פטור ממע״מ"}
 
 
 def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
@@ -49,12 +51,21 @@ def render_mock_invoice(raw: dict) -> Image.Image:
     d.line((MARGIN, 500, WIDTH - MARGIN, 500), fill=LINE, width=3)
     _rtl(d, 530, "תיאור", small, MUTED)
     _ltr(d, 530, "סכום", small, MUTED)
-    _rtl(d, 590, raw.get("description", ""), body)
-    _ltr(d, 590, f"₪{float(raw.get('amount', 0)):,.2f}", body)
-    d.line((MARGIN, 670, WIDTH - MARGIN, 670), fill=LINE, width=3)
-    _rtl(d, 700, "סה״כ לתשלום", big)
-    _ltr(d, 700, f"₪{float(raw.get('amount', 0)):,.2f}", big, ACCENT)
+    # Older demo charges have no lines: the description is their one line.
+    lines = raw.get("lines") or [{"description": raw.get("description", ""), "price": raw.get("amount", 0)}]
+    y = 590
+    for line in lines:
+        _rtl(d, y, line["description"], body)
+        _ltr(d, y, f"₪{float(line['price']):,.2f}", body)
+        vat_note = VAT_NOTES.get(line.get("vat_type"))
+        if vat_note:
+            _rtl(d, y + 44, vat_note, small, MUTED)
+            y += 44
+        y += 70
+    d.line((MARGIN, y, WIDTH - MARGIN, y), fill=LINE, width=3)
+    _rtl(d, y + 30, "סה״כ לתשלום", big)
+    _ltr(d, y + 30, f"₪{float(raw.get('amount', 0)):,.2f}", big, ACCENT)
 
-    _rtl(d, 820, f"אסמכתא: {raw.get('transaction_id', '')}", small, MUTED)
+    _rtl(d, y + 150, f"אסמכתא: {raw.get('transaction_id', '')}", small, MUTED)
     _rtl(d, HEIGHT - 150, "מסמך לדוגמה (מצב בדיקה). אינו חשבונית אמיתית.", small, MUTED)
     return img

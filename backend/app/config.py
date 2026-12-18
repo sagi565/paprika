@@ -1,3 +1,4 @@
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -17,6 +18,8 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     seed_demo: bool = False
     business_name: str = "פפריקה פירות וירקות"
+    # Israel's VAT rate (percent) until the daily check (services/vat.py) has read one.
+    vat_percent: Decimal = Decimal("18")
 
     # Public address of the site (e.g. https://paprika-fruits.netlify.app). Grow redirects
     # customers there and sends its server-to-server notifications to <public_url>/api/grow/...

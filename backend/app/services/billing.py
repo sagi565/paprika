@@ -12,11 +12,14 @@ from sqlalchemy.orm import Session, joinedload
 
 from ..db import SessionLocal
 from ..models import Charge, ChargeStatus, Client, GrowInvoiceNotice
-from . import invoices, printer, relay, whatsapp
+from . import invoices, printer, relay, vat, whatsapp
 from .grow import (
     DUPLICATE_UNIQUE_ID,
     MAX_UNIQUE_ID,
+    VAT_EXEMPT,
+    VAT_INCLUDED,
     ChargeFailed,
+    ChargeLine,
     ChargeRequest,
     ChargeResult,
     CustomerInfo,
@@ -40,6 +43,11 @@ NOTICE_MATCH_DAYS = 60
 # attempt went through, Grow refuses the second and we look the first one up instead.
 UNKNOWN_OUTCOME = "החיבור ל-Grow נקטע ולא ידוע אם החיוב עבר. אפשר לחייב שוב: אם הוא כבר עבר, Grow לא יחייבו פעמיים."
 NOT_FOUND_AFTER_DUPLICATE = "הניסיון הקודם לא עבר ב-Grow. אפשר לחייב שוב."
+PARTS_MISMATCH = "הסכומים בשורה לא מסתדרים. הקלידו אותם שוב ונסו לחייב."
+# The invoice's two lines: fresh fruit and vegetables carry no VAT; general products are typed
+# with VAT already included.
+PRODUCE = "פירות וירקות"
+GOODS = "מוצרים כלליים"
 HEBREW_MONTHS = [
     "ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני",
     "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר",
@@ -59,6 +67,24 @@ def shift_month(month: str, delta: int) -> str:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def charge_lines(ch: Charge) -> list[ChargeLine]:
+    """The invoice's lines for this row: one per part that has an amount."""
+    label = month_label(ch.month)
+    lines = []
+    if ch.produce_amount:
+        lines.append(ChargeLine(f"{PRODUCE}, {label}", ch.produce_amount, VAT_EXEMPT))
+    if ch.goods_amount:
+        lines.append(ChargeLine(f"{GOODS}, {label}", ch.goods_amount, VAT_INCLUDED))
+    return lines
+
+
+def charge_description(ch: Charge, lines: list[ChargeLine]) -> str:
+    """The transaction's description; it names the month, which invoice_matches relies on."""
+    if len(lines) == 1:
+        return lines[0].description
+    return f"{PRODUCE} ו{GOODS}, {month_label(ch.month)}"
 
 
 # Rows the billing page lists: every active kindergarten's. An inactive one's only where money
@@ -127,6 +153,11 @@ def process_charge(charge_id: int) -> None:
         if not card_token:
             _fail(db, ch, "אין כרטיס שמור לגן הזה")
             return
+        lines = charge_lines(ch)
+        if not lines or sum(line.price for line in lines) != ch.amount:
+            log.error("Charge %s: parts don't add up to its amount %s", ch.id, ch.amount)
+            _fail(db, ch, PARTS_MISMATCH)
+            return
         if ch.grow_unique_id is None:
             # Saved before calling Grow, so a crash mid-request leaves it for the retry.
             _assign_unique_id(db, ch)
@@ -137,8 +168,9 @@ def process_charge(charge_id: int) -> None:
                     unique_id=ch.grow_unique_id,
                     card_token=card_token,
                     amount=ch.amount,
-                    description=f"פירות וירקות, {month_label(ch.month)}",
+                    description=charge_description(ch, lines),
                     customer=CustomerInfo.of(ch.client),
+                    lines=lines,
                 )
             )
         except ChargeFailed as exc:
@@ -194,6 +226,7 @@ def _mark_charged(db: Session, ch: Charge, result: ChargeResult) -> None:
     ch.grow_transaction_id = result.transaction_id
     ch.grow_payload = dump_raw(result.raw)
     ch.charged_at = _now()
+    ch.vat_percent = vat.current_percent(db)
     db.commit()
     attach_invoice(db, ch)
     wake_invoice_watcher()
@@ -302,7 +335,7 @@ def _has_number(text: str, value: str) -> bool:
 
 def invoice_matches(ch: Charge, text: str | None) -> bool:
     """Whether an invoice's text is this charge's: the amount, the month (from the description
-    "פירות וירקות, <month> <year>"), and the kindergarten's phone or name.
+    and the lines, "פירות וירקות, <month> <year>"), and the kindergarten's phone or name.
 
     The text is compared as a set of words, because PDF text extraction can turn the order of
     Hebrew words around ("בדיקה שגיא" for "שגיא בדיקה")."""

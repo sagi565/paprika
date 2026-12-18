@@ -44,7 +44,14 @@ export interface ClientBrief {
 export interface Charge {
   id: number;
   month: string;
+  /** What is charged: produce_amount + goods_amount. */
   amount: number | null;
+  /** Fruit and vegetables: no VAT. */
+  produce_amount: number | null;
+  /** General products: the price already includes VAT. */
+  goods_amount: number | null;
+  /** The VAT rate (percent) when it was charged; null before. */
+  vat_percent: number | null;
   status: ChargeStatus;
   error: string | null;
   invoice_error: string | null;
@@ -86,10 +93,26 @@ export interface MonthSummary {
   sending_count: number;
 }
 
+/** Israel's VAT rate as the server's daily check last found it. */
+export interface Vat {
+  percent: number;
+  /** When the rate last changed. */
+  changed_at: string | null;
+  checked_at: string | null;
+  /** Checks have been failing for a while: the rate may be out of date. */
+  stale: boolean;
+}
+
 export interface MonthData {
   month: string;
   rows: Charge[];
   summary: MonthSummary;
+  vat: Vat;
+}
+
+export interface ChargeParts {
+  produce_amount: number | null;
+  goods_amount: number | null;
 }
 
 /** Recently failed charges, and how many are still running. */
@@ -244,7 +267,7 @@ export const api = {
   chargeAll: (month: string) => request<{ started: number }>(`/months/${month}/charge-all`, json("POST")),
   chargeAlerts: () => request<ChargeAlerts>("/charge-alerts"),
   charge: (id: number) => request<ChargeDetail>(`/charges/${id}`),
-  updateAmount: (id: number, amount: number | null) => request<Charge>(`/charges/${id}`, json("PATCH", { amount })),
+  updateAmounts: (id: number, parts: ChargeParts) => request<Charge>(`/charges/${id}`, json("PATCH", parts)),
   chargeOne: (id: number) => request<Charge>(`/charges/${id}/charge`, json("POST")),
   refreshInvoice: (id: number) => request<Charge>(`/charges/${id}/invoice/refresh`, json("POST")),
   uploadInvoice: (id: number, file: File) => {

@@ -74,14 +74,30 @@ class CustomerInfo:
         )
 
 
+# productData[i][vatType] (Grow's "New invoice features"): 1 = the price includes VAT,
+# 2 = the price is before VAT, 3 = exempt from VAT.
+VAT_INCLUDED = 1
+VAT_EXEMPT = 3
+
+
+@dataclass
+class ChargeLine:
+    """One line of the invoice. Grow works out its VAT from vat_type."""
+
+    description: str
+    price: Decimal
+    vat_type: int
+
+
 @dataclass
 class ChargeRequest:
     charge_id: int
     unique_id: int  # transactionUniqueIdentifier; Grow refuses a second request with the same value
     card_token: str
-    amount: Decimal
+    amount: Decimal  # the sum of the lines' prices
     description: str
     customer: CustomerInfo
+    lines: list[ChargeLine]
 
 
 @dataclass
@@ -229,29 +245,34 @@ class LiveGrowGateway(GrowGateway):
 
     def charge_with_token(self, req: ChargeRequest) -> ChargeResult:
         c = req.customer
-        data = self._post(
-            "createTransactionWithToken",
-            {
-                "userId": settings.grow_user_id,
-                "cardToken": req.card_token,
-                "sum": f"{req.amount:.2f}",
-                "description": clean(req.description),
-                "paymentType": 2,  # regular charge
-                "paymentNum": 1,
-                "pageField[fullName]": payer_name(c),
-                "pageField[phone]": mobile_phone(c),
-                "pageField[email]": c.email,
-                "pageField[invoiceName]": clean(c.invoice_name or c.name),
-                "pageField[invoiceLicenseNumber]": clean(c.tax_id),
-                "cField1": req.charge_id,
-                # Grow rejects any second request with the same value (error 1010), whatever
-                # happened to the first. A retry after an unknown outcome reuses it on purpose.
-                # Grow: send exactly one of transactionUniqueIdentifier/transactionGroupIdentifier.
-                "transactionUniqueIdentifier": req.unique_id,
-                # Not in the token spec; asked Grow whether invoices for token charges use it.
-                "invoiceNotifyUrl": webhook_url("invoice-notify"),
-            },
-        )
+        fields = {
+            "userId": settings.grow_user_id,
+            "cardToken": req.card_token,
+            "sum": f"{req.amount:.2f}",
+            "description": clean(req.description),
+            "paymentType": 2,  # regular charge
+            "paymentNum": 1,
+            "pageField[fullName]": payer_name(c),
+            "pageField[phone]": mobile_phone(c),
+            "pageField[email]": c.email,
+            "pageField[invoiceName]": clean(c.invoice_name or c.name),
+            "pageField[invoiceLicenseNumber]": clean(c.tax_id),
+            "cField1": req.charge_id,
+            # Grow rejects any second request with the same value (error 1010), whatever
+            # happened to the first. A retry after an unknown outcome reuses it on purpose.
+            # Grow: send exactly one of transactionUniqueIdentifier/transactionGroupIdentifier.
+            "transactionUniqueIdentifier": req.unique_id,
+            # Not in the token spec; asked Grow whether invoices for token charges use it.
+            "invoiceNotifyUrl": webhook_url("invoice-notify"),
+        }
+        # The invoice's lines, each with its VAT type. Documented in Grow's changelog ("New
+        # invoice features") for the payment call; the token spec doesn't list productData.
+        for i, line in enumerate(req.lines):
+            fields[f"productData[{i}][itemDescription]"] = clean(line.description)
+            fields[f"productData[{i}][price]"] = f"{line.price:.2f}"
+            fields[f"productData[{i}][quantity]"] = 1
+            fields[f"productData[{i}][vatType]"] = line.vat_type
+        data = self._post("createTransactionWithToken", fields)
         raw = {k: v for k, v in data.items() if k not in ("cardToken", "processToken")}
         return ChargeResult(transaction_id=str(data.get("transactionId") or ""), raw=raw)
 
@@ -339,6 +360,10 @@ class MockGrowGateway(GrowGateway):
             "customer": asdict(req.customer),
             "amount": str(req.amount),
             "description": req.description,
+            "lines": [
+                {"description": line.description, "price": str(line.price), "vat_type": line.vat_type}
+                for line in req.lines
+            ],
             "date": date.today().strftime("%d/%m/%Y"),
         }
         return ChargeResult(transaction_id=transaction_id, raw=raw)

@@ -67,7 +67,15 @@ class Charge(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     client_id: Mapped[int] = mapped_column(ForeignKey("clients.id", ondelete="RESTRICT"), index=True)
     month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    # The two parts the owner types: fresh fruit and vegetables (no VAT), and general products
+    # (the price already includes VAT). Each is its own line on Grow's invoice.
+    produce_amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    goods_amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    # What is charged: produce_amount + goods_amount, kept in step by the API.
     amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))
+    # The VAT rate (percent) when the row was charged, to show the VAT part of an old charge as it
+    # was. Grow works out the invoice's VAT by itself; this is only for showing it in the app.
+    vat_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     status: Mapped[str] = mapped_column(String(20), default=ChargeStatus.PENDING, index=True)
     error: Mapped[str | None] = mapped_column(Text)
     grow_transaction_id: Mapped[str | None] = mapped_column(String(100))
@@ -135,6 +143,26 @@ class GrowInvoiceNotice(Base):
     # The invoice's text, read once from its PDF, to match it by what is printed on it (amount,
     # month, phone or name) when no identifier matches. "" when the document has no text.
     document_text: Mapped[str | None] = mapped_column(Text)
+
+
+class VatRate(Base):
+    """Israel's VAT rate as the app last found it (services/vat.py). One row, id 1."""
+
+    __tablename__ = "vat_rate"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    percent: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    # When the rate last changed (None: still the starting value from the settings).
+    changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last check that read a rate, and last check at all (successful or not).
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Why the last check failed (cleared by a successful one).
+    check_error: Mapped[str | None] = mapped_column(Text)
+    # A different rate seen by a check, and since when. It replaces `percent` only when a check
+    # a day later still sees it, so a short-lived edit of the source changes nothing.
+    pending_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    pending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class WhatsAppSession(Base):

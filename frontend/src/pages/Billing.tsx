@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, type Charge, type MonthData } from "../api";
+import { api, type Charge, type MonthData, type Vat } from "../api";
 import { CHARGES_STARTED, reportCharges } from "../components/ChargeAlerts";
 import { Chevron } from "../components/Chevron";
 import { AlertIcon, CheckIcon, MailIcon, PrinterIcon, SearchIcon, WhatsAppIcon } from "../components/icons";
@@ -15,7 +15,9 @@ import {
   formatPhone,
   formatShortDateTime,
   monthLabel,
+  parseMoney,
   shiftMonth,
+  vatPart,
 } from "../format";
 import { matchesClient } from "../search";
 import { localPhone, openWhatsAppModal, refreshWhatsApp, useWhatsApp } from "../whatsapp";
@@ -211,6 +213,8 @@ export function Billing() {
         />
       )}
 
+      {data && <VatLine vat={data.vat} />}
+
       <section className="panel table-panel">
         <div className="toolbar">
           <label className="search">
@@ -273,7 +277,7 @@ export function Billing() {
               <span className="c-actions">חשבונית</span>
             </div>
             {rows.map((row) => (
-              <ChargeRow key={row.id} row={row} onChanged={load} />
+              <ChargeRow key={row.id} row={row} vatPercent={data.vat.percent} onChanged={load} />
             ))}
           </div>
         )}
@@ -314,6 +318,29 @@ export function Billing() {
   );
 }
 
+const DAY = 24 * 60 * 60 * 1000;
+const formatDay = (iso: string) => new Date(iso).toLocaleDateString("he-IL");
+
+/** The VAT rate the server checks daily, and how the two amounts are typed. */
+function VatLine({ vat }: { vat: Vat }) {
+  const changedRecently = !!vat.changed_at && Date.now() - new Date(vat.changed_at).getTime() < 45 * DAY;
+  return (
+    <p className={vat.stale ? "vat-line note-warn" : "vat-line"}>
+      <span>
+        <strong>מע״מ {vat.percent}%</strong>
+        {changedRecently && ` (עודכן ב-${formatDay(vat.changed_at!)})`}
+      </span>
+      <span>פירות וירקות בלי מע״מ · מוצרים כלליים כולל מע״מ</span>
+      {vat.stale && (
+        <span>
+          <AlertIcon size={14} /> לא הצלחנו לבדוק את שיעור המע״מ
+          {vat.checked_at ? ` מאז ${formatDay(vat.checked_at)}` : ""}. Grow מחשבים את המע״מ בחשבונית בעצמם.
+        </span>
+      )}
+    </p>
+  );
+}
+
 /** Charged, with an invoice image, not sent and not already on its way. */
 const isSendable = (r: Charge) =>
   r.status === "charged" && r.has_invoice && r.wa_state !== "queued" && r.wa_state !== "sending";
@@ -348,7 +375,7 @@ function rowTime(row: Charge): string | null {
   }
 }
 
-function ChargeRow({ row, onChanged }: { row: Charge; onChanged: () => void }) {
+function ChargeRow({ row, vatPercent, onChanged }: { row: Charge; vatPercent: number; onChanged: () => void }) {
   const when = rowTime(row);
   return (
     <div className={`grid-row charge-row row-${row.status}`}>
@@ -358,7 +385,7 @@ function ChargeRow({ row, onChanged }: { row: Charge; onChanged: () => void }) {
       </div>
       <span className="c-phone mono">{formatPhone(row.client.phone)}</span>
       <div className="c-amount">
-        <AmountCell row={row} onSaved={onChanged} />
+        <AmountCell row={row} vatPercent={vatPercent} onSaved={onChanged} />
       </div>
       <div className="c-status">
         <StatusBadge status={row.status} />
@@ -396,45 +423,97 @@ function ChargeRow({ row, onChanged }: { row: Charge; onChanged: () => void }) {
   );
 }
 
-function AmountCell({ row, onSaved }: { row: Charge; onSaved: () => void }) {
+const toField = (n: number | null) => n?.toString() ?? "";
+
+/** The month's two parts: fruit and vegetables (no VAT) and general products (typed with VAT
+ * included). The total is what is charged; the VAT shown is the part inside general products. */
+function AmountCell({ row, vatPercent, onSaved }: { row: Charge; vatPercent: number; onSaved: () => void }) {
   const editable = row.status === "pending" || row.status === "failed";
-  const [value, setValue] = useState(row.amount?.toString() ?? "");
+  const percent = row.vat_percent ?? vatPercent;
+  const [produce, setProduce] = useState(toField(row.produce_amount));
+  const [goods, setGoods] = useState(toField(row.goods_amount));
 
-  useEffect(() => setValue(row.amount?.toString() ?? ""), [row.amount]);
+  // Only the part that changed on the server is reset, so typing in the other field survives a reload.
+  useEffect(() => setProduce(toField(row.produce_amount)), [row.produce_amount]);
+  useEffect(() => setGoods(toField(row.goods_amount)), [row.goods_amount]);
 
-  if (!editable) return <span className="amount">{row.amount != null ? formatMoney(row.amount) : "—"}</span>;
+  if (!editable) {
+    if (row.amount == null) return <span className="amount">—</span>;
+    return (
+      <div className="amount-parts">
+        <span className="amount">{formatMoney(row.amount)}</span>
+        {!!row.goods_amount && (
+          <span className="amount-split">
+            {!!row.produce_amount && <span>פירות וירקות {formatMoney(row.produce_amount)}</span>}
+            <span>מוצרים כלליים {formatMoney(row.goods_amount)}</span>
+            <span>מתוכם מע״מ {formatMoney(vatPart(row.goods_amount, percent))}</span>
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const typedProduce = parseMoney(produce);
+  const typedGoods = parseMoney(goods);
 
   const save = async () => {
-    const trimmed = value.trim().replace(/[,₪\s]/g, "");
-    const next = trimmed === "" ? null : Number(trimmed);
-    if (next !== null && (Number.isNaN(next) || next < 0)) {
+    if (typedProduce === undefined || typedGoods === undefined) {
       toast("סכום לא תקין", "error");
-      setValue(row.amount?.toString() ?? "");
+      if (typedProduce === undefined) setProduce(toField(row.produce_amount));
+      if (typedGoods === undefined) setGoods(toField(row.goods_amount));
       return;
     }
-    if (next === row.amount) return;
+    if (typedProduce === row.produce_amount && typedGoods === row.goods_amount) return;
     try {
-      await api.updateAmount(row.id, next);
+      await api.updateAmounts(row.id, { produce_amount: typedProduce, goods_amount: typedGoods });
       onSaved();
     } catch (err) {
       toastError(err);
-      setValue(row.amount?.toString() ?? "");
+      setProduce(toField(row.produce_amount));
+      setGoods(toField(row.goods_amount));
     }
   };
 
-  return (
-    <label className="amount-input">
-      <span aria-hidden>₪</span>
-      <input
-        inputMode="decimal"
-        placeholder="0"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={save}
-        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-        aria-label={`סכום עבור ${row.client.name}`}
-      />
+  const field = (label: ReactNode, value: string, setValue: (v: string) => void, aria: string) => (
+    <label className="amount-field">
+      <span className="amount-label">{label}</span>
+      <span className="amount-input">
+        <span aria-hidden>₪</span>
+        <input
+          inputMode="decimal"
+          placeholder="0"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onBlur={save}
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          aria-label={`${aria} עבור ${row.client.name}`}
+        />
+      </span>
     </label>
+  );
+
+  const goodsNow = typedGoods ?? 0;
+  const total = (typedProduce ?? 0) + goodsNow;
+  return (
+    <div className="amount-parts">
+      {field("פירות וירקות", produce, setProduce, "פירות וירקות")}
+      {field(
+        <>
+          מוצרים כלליים <small>כולל מע״מ</small>
+        </>,
+        goods,
+        setGoods,
+        "מוצרים כלליים כולל מע״מ",
+      )}
+      {goodsNow > 0 && typedProduce !== undefined && (
+        <span className="amount-split">
+          <span>
+            לחיוב <strong>{formatMoney(total)}</strong>
+          </span>
+          <span>מתוכם מע״מ {formatMoney(vatPart(goodsNow, percent))}</span>
+        </span>
+      )}
+    </div>
   );
 }
 

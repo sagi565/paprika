@@ -8,7 +8,7 @@ from .config import settings
 from .db import Base, SessionLocal, add_missing_columns, engine
 from .routers import auth, charges, clients, dashboard, grow_webhook, passkeys, whatsapp as whatsapp_router
 from .seed import seed_demo, seed_demo_history
-from .services import whatsapp
+from .services import vat, whatsapp
 from .services.billing import recover_interrupted, start_invoice_watcher
 from .services.invoices import import_legacy_files
 
@@ -43,8 +43,10 @@ async def lifespan(app: FastAPI):
             seed_demo_history(db)
     whatsapp.restore_session()
     stop_watcher = start_invoice_watcher()
+    stop_vat = vat.start_checker()
     yield
     stop_watcher.set()
+    stop_vat.set()
 
 
 app = FastAPI(

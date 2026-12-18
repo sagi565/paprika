@@ -36,8 +36,10 @@ enabling the fingerprint again. Browsers allow passkeys only over HTTPS or on `l
    With `SEED_DEMO=true`, 11 months of sent charges are added so the chart has data.
 1. **גנים** – add kindergartens one by one or import a CSV (Hebrew headers; a template
    is downloadable on the page). Each one needs a saved Grow card token to be charged.
-2. **חיובים** – pick the month, type each kindergarten's amount, press
-   **חיוב כל הגנים**. Rows are claimed atomically (`pending/failed → processing`) so
+2. **חיובים** – pick the month, type each kindergarten's two amounts, press
+   **חיוב כל הגנים**. **פירות וירקות** carries no VAT; **מוצרים כלליים** is typed with VAT
+   already included. The row shows what will be charged (their sum) and the VAT inside it, and
+   each part goes to Grow as its own invoice line with its VAT type (see **VAT** below). Rows are claimed atomically (`pending/failed → processing`) so
    nothing is charged twice; the page refreshes while the charges run.
    A charge that fails pops up an alert with the kindergarten and Grow's reason: at the side of
    the screen on a computer, across the top on a phone. It follows a running "charge all" on every
@@ -87,6 +89,23 @@ The link is turned into a picture: a PDF or image is converted; a web page is se
 PDF, and otherwise printed by headless Chromium. If Grow's invoice never comes, **העלאה** takes
 the owner's own PDF or photo of it.
 
+## VAT
+
+Grow works out the VAT on each invoice line by itself (`productData[i][vatType]`: 3 = exempt
+for fruit and vegetables, 1 = price includes VAT for general products), so nothing the app
+charges depends on the rate. The app uses it only to show the VAT inside general products, and
+keeps the rate of each charge (`charges.vat_percent`) so old months show what they were.
+
+The rate is checked once a day ([backend/app/services/vat.py](backend/app/services/vat.py)).
+No official source can be read by a server (gov.il answers 403, Wikidata still says 17%), so it
+reads the opening sentence of Hebrew Wikipedia's VAT article ("עומד שיעור המע"מ על 18 אחוזים").
+A new rate replaces the old one only when a check at least 20 hours later still finds it; a failed
+check keeps the last rate and is tried again 6 hours later, and after a week without a good
+check the billing page says so. Between checks the checker sleeps without touching the database,
+so Neon can scale to zero. Until
+the first check, `VAT_PERCENT` (default 18) is used. Charges from before the split have all of
+their amount as fruit and vegetables, as they were sent to Grow.
+
 ## WhatsApp
 
 Sending uses [wacli](https://github.com/openclaw/wacli) (unofficial, WhatsApp Web protocol),
@@ -113,7 +132,7 @@ note to check Grow before charging again.
 |---|---|
 | Save a card (once per kindergarten) | `createPaymentProcess` with `chargeType=3`, `saveCardToken=1`; Grow then sends the browser to `/card-saved`, which returns to the app. Grow posts the token to `/api/grow/notify` (client id + HMAC in `cField1`/`cField2`). When that notification comes without `cardToken` (seen in production), the token is looked up with `getPaymentProcessInfo`, and if Grow has none the reason is kept on the client (`card_error`) and shown in the app. |
 | Approve | Never: Grow asked not to approve a token-only save (`chargeType=3`), and token charges are not approved either |
-| Monthly charge | `createTransactionWithToken`, `paymentType=2`, with only `transactionUniqueIdentifier` (kept across a retry after an unknown outcome, so Grow refuses to charge twice; on error 1010 the earlier attempt is looked up) |
+| Monthly charge | `createTransactionWithToken`, `paymentType=2`, with only `transactionUniqueIdentifier` (kept across a retry after an unknown outcome, so Grow refuses to charge twice; on error 1010 the earlier attempt is looked up). One `productData` line per part, with its `vatType`: documented in Grow's changelog for the payment call, not yet confirmed by Grow for token charges |
 | Invoice | Grow posts `invoiceUrl` to `/api/grow/invoice-notify`; the PDF/image is turned into the PNG sent on WhatsApp |
 
 Webhook URLs carry `?key=GROW_WEBHOOK_KEY`; the access log shows it as `key=***`.

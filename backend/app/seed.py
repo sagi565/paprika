@@ -15,23 +15,27 @@ HISTORY_MONTHS = 11
 SEASON = {4: 0.8, 7: 0.55, 8: 0.3, 9: 0.9}
 
 DEMO_CLIENTS = [
-    # name, contact, phone, amount this month, has saved card
-    ("גן רימון", "מירב", "0501110001", "1240", True),
-    ("גן חצב", "אורית", "0521110002", "980.50", True),
-    ("גן אלון", "שירה", "0541110003", "1410", True),
-    ("גן תאנה", "דנה", "0501110004", "760", False),
-    ("גן שקד", "רותם", "0531110005", "1120", True),
-    ("גן כלנית", "נועה", "0581110006", None, True),
-    ("גן זית", "טל", "0501110007", "890", True),
-    ("גן דובדבן", "הילה", "0521110008", "1305", True),
+    # name, contact, phone, fruit and vegetables this month, general products (VAT included), has saved card
+    ("גן רימון", "מירב", "0501110001", "1240", "236", True),
+    ("גן חצב", "אורית", "0521110002", "980.50", None, True),
+    ("גן אלון", "שירה", "0541110003", "1410", "118", True),
+    ("גן תאנה", "דנה", "0501110004", "760", None, False),
+    ("גן שקד", "רותם", "0531110005", "1120", None, True),
+    ("גן כלנית", "נועה", "0581110006", None, None, True),
+    ("גן זית", "טל", "0501110007", "890", "59", True),
+    ("גן דובדבן", "הילה", "0521110008", "1305", None, True),
 ]
+
+
+def _money(value: str | None) -> Decimal | None:
+    return Decimal(value) if value else None
 
 
 def seed_demo(db: Session) -> None:
     if db.scalar(select(Client.id).limit(1)) is not None:
         return
     month = date.today().strftime("%Y-%m")
-    for i, (name, contact, phone, amount, has_card) in enumerate(DEMO_CLIENTS):
+    for i, (name, contact, phone, produce, goods, has_card) in enumerate(DEMO_CLIENTS):
         client = Client(
             name=name,
             contact_name=contact,
@@ -41,7 +45,16 @@ def seed_demo(db: Session) -> None:
         )
         db.add(client)
         db.flush()
-        db.add(Charge(client_id=client.id, month=month, amount=Decimal(amount) if amount else None))
+        parts = [a for a in (_money(produce), _money(goods)) if a is not None]
+        db.add(
+            Charge(
+                client_id=client.id,
+                month=month,
+                produce_amount=_money(produce),
+                goods_amount=_money(goods),
+                amount=sum(parts) if parts else None,
+            )
+        )
     db.commit()
 
 
@@ -78,6 +91,7 @@ def seed_demo_history(db: Session) -> None:
                     client_id=client.id,
                     month=month,
                     amount=amount,
+                    produce_amount=amount,
                     status=ChargeStatus.SENT,
                     grow_transaction_id=raw["transaction_id"],
                     grow_payload=dump_raw(raw),

@@ -14,6 +14,18 @@ export const formatMoney = (n: number) => currency.format(n);
 export const formatMoneyCompact = (n: number) => compactCurrency.format(n);
 export const formatMoneyWhole = (n: number) => wholeCurrency.format(n);
 
+/** The VAT inside a price that already includes it (as services/vat.vat_part on the server). */
+export const vatPart = (gross: number, percent: number) =>
+  Math.round(((gross * percent) / (100 + percent)) * 100) / 100;
+
+/** A typed amount: null when empty, undefined when it isn't a valid amount. */
+export function parseMoney(text: string): number | null | undefined {
+  const trimmed = text.trim().replace(/[,₪\s]/g, "");
+  if (trimmed === "") return null;
+  const n = Number(trimmed);
+  return Number.isNaN(n) || n < 0 ? undefined : n;
+}
+
 /** "30.10 · 14:32" */
 export function formatShortDateTime(iso: string): string {
   const d = new Date(iso);

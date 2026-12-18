@@ -20,8 +20,9 @@ from ..schemas import (
     MonthSummary,
     SentUpdate,
     StartedOut,
+    VatOut,
 )
-from ..services import billing, invoice_email, invoices, printer, relay, whatsapp
+from ..services import billing, invoice_email, invoices, printer, relay, vat, whatsapp
 
 router = APIRouter(tags=["charges"], dependencies=[Depends(require_auth)])
 
@@ -64,7 +65,17 @@ def get_month(month: Month, db: Session = Depends(get_db)):
         .order_by(Client.name)
     ).all()
     out = [ChargeOut.of(r) for r in rows]
-    return MonthOut(month=month, rows=out, summary=_summary(out))
+    return MonthOut(month=month, rows=out, summary=_summary(out), vat=_vat(db))
+
+
+def _vat(db: Session) -> VatOut:
+    row = vat.state(db)
+    return VatOut(
+        percent=float(row.percent),
+        changed_at=row.changed_at,
+        checked_at=row.checked_at,
+        stale=vat.is_stale(row),
+    )
 
 
 @router.post("/months/{month}/charge-all", response_model=StartedOut)
@@ -125,7 +136,10 @@ def update_charge(charge_id: int, body: ChargeUpdate, db: Session = Depends(get_
     ch = _load(db, charge_id)
     if ch.status not in ChargeStatus.EDITABLE:
         raise HTTPException(status.HTTP_409_CONFLICT, "אי אפשר לשנות סכום אחרי חיוב")
-    ch.amount = Decimal(str(round(body.amount, 2))) if body.amount is not None else None
+    ch.produce_amount = _money(body.produce_amount)
+    ch.goods_amount = _money(body.goods_amount)
+    parts = [a for a in (ch.produce_amount, ch.goods_amount) if a is not None]
+    ch.amount = sum(parts, Decimal("0.00")) if parts else None
     if ch.amount is None and ch.status == ChargeStatus.FAILED and ch.grow_unique_id is None:
         # Clearing the amount of a row that failed before reaching Grow (no card, a clear
         # decline) starts it over. A row with an outstanding Grow identifier keeps its status
@@ -133,6 +147,10 @@ def update_charge(charge_id: int, body: ChargeUpdate, db: Session = Depends(get_
         ch.status, ch.error = ChargeStatus.PENDING, None
     db.commit()
     return ChargeOut.of(ch)
+
+
+def _money(value: float | None) -> Decimal | None:
+    return Decimal(str(round(value, 2))) if value is not None else None
 
 
 @router.post("/charges/{charge_id}/charge", response_model=ChargeOut)

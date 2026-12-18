@@ -48,6 +48,12 @@ NEW_COLUMNS = (
     "ALTER TABLE charges ADD COLUMN IF NOT EXISTS wa_auto_at TIMESTAMPTZ",
     "ALTER TABLE clients ADD COLUMN IF NOT EXISTS card_error TEXT",
     "ALTER TABLE grow_invoice_notices ADD COLUMN IF NOT EXISTS document_text TEXT",
+    "ALTER TABLE charges ADD COLUMN IF NOT EXISTS produce_amount NUMERIC(10, 2)",
+    "ALTER TABLE charges ADD COLUMN IF NOT EXISTS goods_amount NUMERIC(10, 2)",
+    "ALTER TABLE charges ADD COLUMN IF NOT EXISTS vat_percent NUMERIC(5, 2)",
+    # Before the split, every charge was one line, "פירות וירקות": its amount is that part.
+    "UPDATE charges SET produce_amount = amount"
+    " WHERE amount IS NOT NULL AND produce_amount IS NULL AND goods_amount IS NULL",
 )
 
 
