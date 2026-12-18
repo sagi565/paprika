@@ -196,6 +196,7 @@ def _mark_charged(db: Session, ch: Charge, result: ChargeResult) -> None:
     ch.charged_at = _now()
     db.commit()
     attach_invoice(db, ch)
+    wake_invoice_watcher()
 
 
 # ---------- invoices ----------
@@ -428,10 +429,12 @@ def attach_invoice_by_id(charge_id: int) -> None:
             attach_invoice(db, ch)
 
 
-def retry_missing_invoices() -> None:
+def retry_missing_invoices() -> datetime | None:
     """Look again for invoices that haven't come: every few minutes in the first hour after
-    the charge, then every half hour, for two weeks."""
+    the charge, then every half hour, for two weeks. Returns when the next look is due, or None
+    when no charge is waiting for its invoice."""
     now = _now()
+    next_due: datetime | None = None
     with SessionLocal() as db:
         rows = db.scalars(
             select(Charge).where(
@@ -444,18 +447,51 @@ def retry_missing_invoices() -> None:
             gap = timedelta(minutes=3) if now - ch.charged_at < timedelta(hours=1) else timedelta(minutes=30)
             if ch.invoice_checked_at is None or now - ch.invoice_checked_at >= gap:
                 attach_invoice(db, ch)
+                if ch.invoice_image:
+                    continue
+            due = (ch.invoice_checked_at or now) + gap
+            next_due = due if next_due is None else min(next_due, due)
+    return next_due
 
 
-def start_invoice_watcher(interval: float = 60) -> threading.Event:
-    """Background thread for retry_missing_invoices. Set the returned event to stop it."""
-    stop = threading.Event()
+# The database (Neon) is billed for every hour it is awake and goes to sleep after 5 minutes
+# without a query. So the watcher sleeps until a missing invoice is next due, instead of asking
+# every minute: that kept the database awake around the clock and used up the free plan's
+# monthly hours in December 2026, which took the whole site down.
+WATCHER_IDLE_WAIT = timedelta(hours=6)  # a check now and then even when nothing is missing
+WATCHER_ERROR_WAIT = timedelta(minutes=30)  # after a failed round (e.g. the database is down)
+_watcher_wake = threading.Event()
+
+
+def wake_invoice_watcher() -> None:
+    """A charge has just been made: check its invoice on schedule instead of at the next idle round."""
+    _watcher_wake.set()
+
+
+class _WatcherStop(threading.Event):
+    """Setting it also wakes the sleeping watcher, so it stops at once."""
+
+    def set(self) -> None:
+        super().set()
+        _watcher_wake.set()
+
+
+def start_invoice_watcher() -> threading.Event:
+    """Background thread for retry_missing_invoices: a round right away, then each time one is
+    due. Set the returned event to stop it."""
+    stop = _WatcherStop()
 
     def loop() -> None:
-        while not stop.wait(interval):
+        while not stop.is_set():
+            _watcher_wake.clear()  # before the round, so a wake during it is not lost
             try:
-                retry_missing_invoices()
+                due = retry_missing_invoices()
             except Exception:
                 log.exception("Invoice retry round failed")
+                due = _now() + WATCHER_ERROR_WAIT
+            latest = _now() + WATCHER_IDLE_WAIT
+            wait = (min(due, latest) if due else latest) - _now()
+            _watcher_wake.wait(max(wait.total_seconds(), 1.0))
 
     threading.Thread(target=loop, name="invoice-watcher", daemon=True).start()
     return stop
