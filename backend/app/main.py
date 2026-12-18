@@ -1,8 +1,10 @@
 import logging
 import re
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from sqlalchemy.exc import OperationalError
 
 from .config import settings
 from .db import Base, SessionLocal, add_missing_columns, engine
@@ -13,6 +15,7 @@ from .services.billing import recover_interrupted, start_invoice_watcher
 from .services.invoices import import_legacy_files
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
 _KEY_PARAM = re.compile(r"([?&]key=)[^&\s]*")
 
@@ -30,8 +33,9 @@ class HideWebhookKey(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(HideWebhookKey())
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
+def prepare_database() -> None:
+    """Startup work that needs the database: tables and new columns, rows a restart cut off,
+    the saved WhatsApp session."""
     Base.metadata.create_all(engine)
     add_missing_columns()
     with SessionLocal() as db:
@@ -42,11 +46,51 @@ async def lifespan(app: FastAPI):
             seed_demo(db)
             seed_demo_history(db)
     whatsapp.restore_session()
-    stop_watcher = start_invoice_watcher()
-    stop_vat = vat.start_checker()
+
+
+# When the database can't be reached at startup, the API starts anyway and keeps trying, so a
+# deploy still goes through and the site comes back by itself once the database answers. On
+# 18/12/2026 Neon paused the project for the rest of the month (free plan hours used up), and
+# a deploy that needed the database on startup could only fail.
+DB_RETRY_SECONDS = 60
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    stopping = threading.Event()
+    stops: list[threading.Event] = []
+
+    def start_background_work() -> None:
+        stops.append(start_invoice_watcher())
+        stops.append(vat.start_checker())
+
+    def wait_for_database() -> None:
+        # Every step of prepare_database can safely run again, so any failure is retried.
+        while not stopping.wait(DB_RETRY_SECONDS):
+            try:
+                prepare_database()
+            except OperationalError as exc:
+                log.warning("Database still unreachable, trying again in %s s: %s", DB_RETRY_SECONDS, exc.orig)
+                continue
+            except Exception:
+                log.exception("Preparing the database failed; trying again in %s s", DB_RETRY_SECONDS)
+                continue
+            log.info("Database reachable again; startup finished")
+            if not stopping.is_set():
+                start_background_work()
+            return
+
+    try:
+        prepare_database()  # normally done before the first request is served
+    except OperationalError as exc:
+        log.error("Database unreachable at startup; starting without it and retrying: %s", exc.orig)
+        threading.Thread(target=wait_for_database, name="wait-for-database", daemon=True).start()
+    else:
+        start_background_work()
     yield
-    stop_watcher.set()
-    stop_vat.set()
+    stopping.set()
+    for stop in stops:
+        stop.set()
 
 
 app = FastAPI(
