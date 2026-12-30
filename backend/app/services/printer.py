@@ -17,9 +17,20 @@ MARGIN = 18
 ONE_PAGE_SLACK = 1.15
 
 
-def invoice_pdf(png: bytes) -> bytes:
-    """The stored invoice image as an A4 PDF. Several pages stacked in one image (see
-    invoices.pdf_to_png) are split back into pages at A4 height."""
+def invoice_pdf(pngs: list[bytes]) -> bytes:
+    """The stored invoice images as one A4 PDF, each invoice starting on its own page."""
+    doc = pymupdf.open()
+    try:
+        for png in pngs:
+            _add_invoice(doc, png)
+        return doc.tobytes(deflate=True)
+    finally:
+        doc.close()
+
+
+def _add_invoice(doc: pymupdf.Document, png: bytes) -> None:
+    """Several pages stacked in one image (see invoices.pdf_to_png) are split back into pages at
+    A4 height."""
     with Image.open(io.BytesIO(png)) as img:
         sheet = img.convert("RGB")
     box_w, box_h = A4_W - 2 * MARGIN, A4_H - 2 * MARGIN
@@ -29,7 +40,6 @@ def invoice_pdf(png: bytes) -> bytes:
     else:
         slices = [sheet.crop((0, y, sheet.width, min(y + page_px, sheet.height))) for y in range(0, sheet.height, page_px)]
 
-    doc = pymupdf.open()
     for part in slices:
         scale = min(box_w / part.width, box_h / part.height)
         w, h = part.width * scale, part.height * scale
@@ -38,19 +48,15 @@ def invoice_pdf(png: bytes) -> bytes:
         buf = io.BytesIO()
         part.save(buf, "PNG", optimize=True)
         page.insert_image(pymupdf.Rect(x, MARGIN, x + w, MARGIN + h), stream=buf.getvalue())
-    try:
-        return doc.tobytes(deflate=True)
-    finally:
-        doc.close()
 
 
-def send_to_printer(png: bytes, filename: str, subject: str) -> None:
-    """Email the invoice to the printer through the Gmail relay. Raises relay.RelayError."""
+def send_to_printer(pngs: list[bytes], filename: str, subject: str) -> None:
+    """Email the invoices, as one PDF, to the printer through the Gmail relay. Raises relay.RelayError."""
     relay.post(
         {
             "subject": subject,
             "filename": filename,
-            "pdf": base64.b64encode(invoice_pdf(png)).decode("ascii"),
+            "pdf": base64.b64encode(invoice_pdf(pngs)).decode("ascii"),
         },
         failed="שליחה למדפסת נכשלה",
     )

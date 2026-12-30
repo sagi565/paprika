@@ -41,22 +41,40 @@ export interface ClientBrief {
   has_card_token: boolean;
 }
 
+/** One charge in Grow, with its own invoice. A bill above the card's limit has several. */
+export interface ChargePart {
+  id: number;
+  amount: number | null;
+  status: ChargeStatus;
+  invoice_error: string | null;
+  has_invoice: boolean;
+  invoice_key: string | null;
+  grow_transaction_id: string | null;
+}
+
+/** A bill: one line on the billing page. An action on it covers all its parts. */
 export interface Charge {
   id: number;
   month: string;
+  /** 1: the month's regular bill; 2 and up: more bills in the same month. */
+  bill_no: number;
   /** What is charged: produce_amount + goods_amount. */
   amount: number | null;
   /** Fruit and vegetables: no VAT. */
   produce_amount: number | null;
   /** General products: the price already includes VAT. */
   goods_amount: number | null;
+  /** What was charged so far; less than `amount` when only some of the parts went through. */
+  charged_amount: number;
   /** The VAT rate (percent) when it was charged; null before. */
   vat_percent: number | null;
   status: ChargeStatus;
   error: string | null;
   invoice_error: string | null;
+  /** Every part has its invoice. */
   has_invoice: boolean;
   invoice_key: string | null;
+  parts: ChargePart[];
   /** Direct WhatsApp send from the business's number. */
   wa_state: "queued" | "sending" | "failed" | null;
   wa_error: string | null;
@@ -108,6 +126,8 @@ export interface MonthData {
   rows: Charge[];
   summary: MonthSummary;
   vat: Vat;
+  /** The most a card takes in one charge; a bigger bill is split. */
+  charge_limit: number;
 }
 
 export interface ChargeParts {
@@ -268,6 +288,11 @@ export const api = {
   chargeAlerts: () => request<ChargeAlerts>("/charge-alerts"),
   charge: (id: number) => request<ChargeDetail>(`/charges/${id}`),
   updateAmounts: (id: number, parts: ChargeParts) => request<Charge>(`/charges/${id}`, json("PATCH", parts)),
+  /** Another bill in the same month, for a kindergarten that was already charged. */
+  addCharge: (month: string, clientId: number, parts: ChargeParts) =>
+    request<Charge>(`/months/${month}/charges`, json("POST", { client_id: clientId, ...parts })),
+  /** Gives up what is left to charge: an added bill, or the rest of one charged in part. */
+  dropCharge: (id: number) => request<void>(`/charges/${id}`, json("DELETE")),
   chargeOne: (id: number) => request<Charge>(`/charges/${id}/charge`, json("POST")),
   refreshInvoice: (id: number) => request<Charge>(`/charges/${id}/invoice/refresh`, json("POST")),
   uploadInvoice: (id: number, file: File) => {

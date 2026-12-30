@@ -18,6 +18,15 @@ export const formatMoneyWhole = (n: number) => wholeCurrency.format(n);
 export const vatPart = (gross: number, percent: number) =>
   Math.round(((gross * percent) / (100 + percent)) * 100) / 100;
 
+/** The charges a bill is split into: full ones and then the rest (bills.split_amounts on the server). */
+export function splitAmount(total: number, limit: number): number[] {
+  const parts: number[] = [];
+  for (let left = Math.round(total * 100); left > 0; left -= limit * 100) parts.push(Math.min(left, limit * 100) / 100);
+  return parts;
+}
+
+export const formatSum = (amounts: number[]) => amounts.map(formatMoney).join(" + ");
+
 /** A typed amount: null when empty, undefined when it isn't a valid amount. */
 export function parseMoney(text: string): number | null | undefined {
   const trimmed = text.trim().replace(/[,₪\s]/g, "");

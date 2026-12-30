@@ -1,11 +1,11 @@
 import type { ChargeStatus } from "../api";
 import { STATUS_LABEL } from "../format";
 
-export function StatusBadge({ status }: { status: ChargeStatus }) {
+export function StatusBadge({ status, label }: { status: ChargeStatus; label?: string }) {
   return (
     <span className={`badge badge-${status}`}>
       {status === "processing" ? <span className="spinner" aria-hidden /> : <span className="badge-dot" aria-hidden />}
-      {STATUS_LABEL[status]}
+      {label ?? STATUS_LABEL[status]}
     </span>
   );
 }

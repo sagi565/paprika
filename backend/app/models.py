@@ -32,7 +32,7 @@ class Client(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(default=True)
     # Print every invoice of this kindergarten on the business's printer as soon as it arrives
-    # (services/billing.auto_print).
+    # (services/billing.invoice_arrived).
     auto_print: Mapped[bool] = mapped_column(default=False, server_default="false")
     # Send every invoice of this kindergarten on WhatsApp to its phone as soon as it arrives
     # (services/whatsapp.auto_send). On by default.
@@ -59,14 +59,21 @@ class Client(Base):
 
 
 class Charge(Base):
-    """One client's bill for one month."""
+    """One charge in Grow, with its own invoice: a client's bill for a month, or one part of it
+    (see services/bills.py)."""
 
     __tablename__ = "charges"
-    __table_args__ = (UniqueConstraint("client_id", "month"),)
+    __table_args__ = (
+        UniqueConstraint("client_id", "month", "bill_no", "part_no", name="charges_bill_part_key"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     client_id: Mapped[int] = mapped_column(ForeignKey("clients.id", ondelete="RESTRICT"), index=True)
     month: Mapped[str] = mapped_column(String(7), index=True)  # YYYY-MM
+    # 1 is the month's regular bill; 2 and up are more bills the owner added in the same month.
+    bill_no: Mapped[int] = mapped_column(default=1, server_default="1")
+    # A bill above the card's limit per charge is charged in parts: 1, 2...
+    part_no: Mapped[int] = mapped_column(default=1, server_default="1")
     # The two parts the owner types: fresh fruit and vegetables (no VAT), and general products
     # (the price already includes VAT). Each is its own line on Grow's invoice.
     produce_amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2))

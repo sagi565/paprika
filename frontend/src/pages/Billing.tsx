@@ -3,21 +3,23 @@ import { Link, useSearchParams } from "react-router-dom";
 import { api, type Charge, type MonthData, type Vat } from "../api";
 import { CHARGES_STARTED, reportCharges } from "../components/ChargeAlerts";
 import { Chevron } from "../components/Chevron";
-import { AlertIcon, CheckIcon, MailIcon, PrinterIcon, SearchIcon, WhatsAppIcon } from "../components/icons";
+import { AlertIcon, CheckIcon, MailIcon, PlusIcon, PrinterIcon, SearchIcon, WhatsAppIcon } from "../components/icons";
+import { InvoiceImage, invoiceFileName, readyParts, useInvoiceTabs } from "../components/Invoices";
 import { Modal } from "../components/Modal";
 import { MonthBoard, type StripCell } from "../components/MonthBoard";
 import { StatusBadge } from "../components/StatusBadge";
 import { toast, toastError } from "../components/toast";
-import { ZoomImage } from "../components/ZoomImage";
 import {
   currentMonth,
   formatMoney,
   formatMoneyWhole,
   formatPhone,
   formatShortDateTime,
+  formatSum,
   monthLabel,
   parseMoney,
   shiftMonth,
+  splitAmount,
   vatPart,
 } from "../format";
 import { matchesClient } from "../search";
@@ -49,6 +51,28 @@ function matchesFilter(row: Charge, filter: Filter): boolean {
 // Same rule as the backend's charge-all: an inactive kindergarten is never charged with the rest.
 const isChargeable = (r: Charge) =>
   r.client.active && (r.status === "pending" || r.status === "failed") && (r.amount ?? 0) > 0;
+
+/** What a charge of this row would take now: the rest, when some of its parts already went through. */
+const leftToCharge = (r: Charge) => Math.round(((r.amount ?? 0) - r.charged_amount) * 100) / 100;
+
+const isDone = (r: Charge) => r.status === "charged" || r.status === "sent";
+/** Some of the bill's parts went through and the rest didn't. */
+const isPartial = (r: Charge) => !isDone(r) && r.charged_amount > 0;
+
+const BILL_NAMES = ["", "", "חיוב שני", "חיוב שלישי", "חיוב רביעי"];
+const billName = (r: Charge) => BILL_NAMES[r.bill_no] ?? `חיוב ${r.bill_no}`;
+
+/** The rows that offer another charge: each kindergarten's last one, once all of them went through. */
+function rowsToAddTo(rows: Charge[]): Set<number> {
+  const last = new Map<number, Charge>();
+  const open = new Set<number>();
+  for (const r of rows) {
+    if (!isDone(r)) open.add(r.client.id);
+    if (r.bill_no > (last.get(r.client.id)?.bill_no ?? 0)) last.set(r.client.id, r);
+  }
+  const offered = [...last.values()].filter((r) => !open.has(r.client.id) && r.client.active && r.client.has_card_token);
+  return new Set(offered.map((r) => r.id));
+}
 
 export function Billing() {
   const [params, setParams] = useSearchParams();
@@ -105,6 +129,8 @@ export function Billing() {
   );
   const chargeable = useMemo(() => (data?.rows ?? []).filter(isChargeable), [data]);
   const sendable = useMemo(() => (data?.rows ?? []).filter(isSendable), [data]);
+  const canAddTo = useMemo(() => rowsToAddTo(data?.rows ?? []), [data]);
+  const [addingTo, setAddingTo] = useState<Charge | null>(null);
   const wa = useWhatsApp();
   const [confirmingSend, setConfirmingSend] = useState(false);
 
@@ -118,7 +144,7 @@ export function Billing() {
     setConfirmingSend(false);
     try {
       const { started } = await api.sendWhatsAppAll(month);
-      toast(started ? `שולחים ${started} חשבוניות בוואטסאפ…` : "אין חשבוניות לשליחה");
+      toast(started ? `שולחים בוואטסאפ את החשבוניות של ${started} חיובים…` : "אין חשבוניות לשליחה");
       load();
     } catch (err) {
       toastError(err);
@@ -278,12 +304,29 @@ export function Billing() {
               <span className="c-actions">חשבונית</span>
             </div>
             {rows.map((row) => (
-              <ChargeRow key={row.id} row={row} vatPercent={data.vat.percent} onChanged={load} />
+              <ChargeRow
+                key={row.id}
+                row={row}
+                vatPercent={data.vat.percent}
+                limit={data.charge_limit}
+                onAdd={canAddTo.has(row.id) ? () => setAddingTo(row) : undefined}
+                onChanged={load}
+              />
             ))}
           </div>
         )}
       </section>
 
+      {addingTo && data && (
+        <AddCharge
+          to={addingTo}
+          charged={data.rows.filter((r) => r.client.id === addingTo.client.id).reduce((sum, r) => sum + r.charged_amount, 0)}
+          vatPercent={data.vat.percent}
+          limit={data.charge_limit}
+          onClose={() => setAddingTo(null)}
+          onChanged={load}
+        />
+      )}
       {confirming && data && (
         <ConfirmChargeAll
           data={data}
@@ -309,7 +352,7 @@ export function Billing() {
           }
         >
           <p className="lead">
-            {sendable.length} חשבוניות יישלחו עכשיו בוואטסאפ מהמספר{" "}
+            {sendable.reduce((sum, r) => sum + r.parts.length, 0)} חשבוניות יישלחו עכשיו בוואטסאפ מהמספר{" "}
             <bdi className="mono">{localPhone(wa?.phone ?? null)}</bdi>, כל אחת לטלפון של הגן שלה.
           </p>
           <p className="note">ההודעות יוצאות אחת אחרי השנייה, בהפרש של כמה שניות. אפשר לסגור את הדף בינתיים.</p>
@@ -376,38 +419,59 @@ function rowTime(row: Charge): string | null {
   }
 }
 
-function ChargeRow({ row, vatPercent, onChanged }: { row: Charge; vatPercent: number; onChanged: () => void }) {
+interface RowProps {
+  row: Charge;
+  vatPercent: number;
+  limit: number;
+  /** Opens the dialog for another charge this month; missing where that isn't possible. */
+  onAdd?: () => void;
+  onChanged: () => void;
+}
+
+function ChargeRow({ row, vatPercent, limit, onAdd, onChanged }: RowProps) {
   const when = rowTime(row);
+  const partial = isPartial(row);
+  const ready = readyParts(row).length;
   return (
     <div className={`grid-row charge-row row-${row.status}`}>
       <div className="c-name">
-        <span className="name">{row.client.name}</span>
+        <span className="name">
+          {row.client.name}
+          {row.bill_no > 1 && <span className="bill-tag">{billName(row)}</span>}
+        </span>
         {row.client.contact_name && <span className="sub">{row.client.contact_name}</span>}
       </div>
       <span className="c-phone mono">{formatPhone(row.client.phone)}</span>
       <div className="c-amount">
-        <AmountCell row={row} vatPercent={vatPercent} onSaved={onChanged} />
+        <AmountCell row={row} vatPercent={vatPercent} limit={limit} onSaved={onChanged} />
+        {onAdd && (
+          <button className="add-charge" onClick={onAdd} aria-label={`חיוב נוסף החודש של ${row.client.name}`}>
+            <PlusIcon size={15} /> חיוב נוסף
+          </button>
+        )}
       </div>
       <div className="c-status">
-        <StatusBadge status={row.status} />
+        <StatusBadge status={row.status} label={partial && row.status === "failed" ? "חויב חלקית" : undefined} />
         {row.status === "failed" && row.error && <span className="note note-bad">{row.error}</span>}
-        {(row.status === "charged" || row.status === "sent") && !row.has_invoice && row.invoice_error && (
-          <span className="note note-warn">{row.invoice_error}</span>
+        {isDone(row) && !row.has_invoice && row.invoice_error && (
+          <span className="note note-warn">
+            {ready > 0 ? `הגיעו ${ready} מתוך ${row.parts.length} חשבוניות. השאר יופיעו כאן לבד.` : row.invoice_error}
+          </span>
         )}
-        {row.status === "charged" && row.wa_state === "failed" && row.wa_error && (
+        {(row.status === "charged" || partial) && row.wa_state === "failed" && row.wa_error && (
           <span className="note note-bad">{row.wa_error}</span>
         )}
-        {(row.status === "charged" || row.status === "sent") && row.emailed_at && (
+        {isDone(row) && row.emailed_at && (
           <span className="note note-ok">
             <MailIcon size={14} /> נשלח במייל
           </span>
         )}
-        {(row.status === "charged" || row.status === "sent") && row.printed_at && (
+        {isDone(row) && row.printed_at && (
           <span className="note note-ok" title={formatShortDateTime(row.printed_at)}>
             <PrinterIcon size={14} /> נשלח למדפסת
           </span>
         )}
-        {(row.status === "charged" || row.status === "sent") && !row.printed_at && row.print_error && (
+        {isDone(row) && !row.printed_at && row.print_error && (
           <span className="note note-bad">{row.print_error}</span>
         )}
         {row.status === "pending" && !row.client.has_card_token && (
@@ -426,56 +490,36 @@ function ChargeRow({ row, vatPercent, onChanged }: { row: Charge; vatPercent: nu
 
 const toField = (n: number | null) => n?.toString() ?? "";
 
-/** The month's two parts: fruit and vegetables (no VAT) and general products (typed with VAT
- * included). The total is what is charged; the VAT shown is the part inside general products. */
-function AmountCell({ row, vatPercent, onSaved }: { row: Charge; vatPercent: number; onSaved: () => void }) {
-  const editable = row.status === "pending" || row.status === "failed";
-  const percent = row.vat_percent ?? vatPercent;
-  const [produce, setProduce] = useState(toField(row.produce_amount));
-  const [goods, setGoods] = useState(toField(row.goods_amount));
-
-  // Only the part that changed on the server is reset, so typing in the other field survives a reload.
-  useEffect(() => setProduce(toField(row.produce_amount)), [row.produce_amount]);
-  useEffect(() => setGoods(toField(row.goods_amount)), [row.goods_amount]);
-
-  if (!editable) {
-    if (row.amount == null) return <span className="amount">—</span>;
-    return (
-      <div className="amount-parts">
-        <span className="amount">{formatMoney(row.amount)}</span>
-        {!!row.goods_amount && (
-          <span className="amount-split">
-            {!!row.produce_amount && <span>פירות וירקות {formatMoney(row.produce_amount)}</span>}
-            <span>מוצרים כלליים {formatMoney(row.goods_amount)}</span>
-            <span>מתוכם מע״מ {formatMoney(vatPart(row.goods_amount, percent))}</span>
-          </span>
-        )}
-      </div>
-    );
-  }
-
+/** The two amounts as they are typed: fruit and vegetables (no VAT) and general products (VAT
+ * included). What isn't a valid amount is `undefined`. */
+function useAmounts(produceValue: number | null, goodsValue: number | null) {
+  const [produce, setProduce] = useState(toField(produceValue));
+  const [goods, setGoods] = useState(toField(goodsValue));
   const typedProduce = parseMoney(produce);
   const typedGoods = parseMoney(goods);
-
-  const save = async () => {
-    if (typedProduce === undefined || typedGoods === undefined) {
-      toast("סכום לא תקין", "error");
-      if (typedProduce === undefined) setProduce(toField(row.produce_amount));
-      if (typedGoods === undefined) setGoods(toField(row.goods_amount));
-      return;
-    }
-    if (typedProduce === row.produce_amount && typedGoods === row.goods_amount) return;
-    try {
-      await api.updateAmounts(row.id, { produce_amount: typedProduce, goods_amount: typedGoods });
-      onSaved();
-    } catch (err) {
-      toastError(err);
-      setProduce(toField(row.produce_amount));
-      setGoods(toField(row.goods_amount));
-    }
+  return {
+    produce: { text: produce, set: setProduce, value: typedProduce },
+    goods: { text: goods, set: setGoods, value: typedGoods },
+    valid: typedProduce !== undefined && typedGoods !== undefined,
+    total: Math.round(((typedProduce ?? 0) + (typedGoods ?? 0)) * 100) / 100,
   };
+}
 
-  const field = (label: ReactNode, value: string, setValue: (v: string) => void, aria: string) => (
+function AmountFields({
+  amounts,
+  name,
+  vatPercent,
+  limit,
+  onDone,
+}: {
+  amounts: ReturnType<typeof useAmounts>;
+  name: string;
+  vatPercent: number;
+  limit: number;
+  /** An amount was typed and left. */
+  onDone?: () => void;
+}) {
+  const field = (label: ReactNode, value: { text: string; set: (v: string) => void }, aria: string) => (
     <label className="amount-field">
       <span className="amount-label">{label}</span>
       <span className="amount-input">
@@ -483,38 +527,185 @@ function AmountCell({ row, vatPercent, onSaved }: { row: Charge; vatPercent: num
         <input
           inputMode="decimal"
           placeholder="0"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onBlur={save}
+          value={value.text}
+          onChange={(e) => value.set(e.target.value)}
+          onBlur={onDone}
           onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-          aria-label={`${aria} עבור ${row.client.name}`}
+          aria-label={`${aria} עבור ${name}`}
         />
       </span>
     </label>
   );
-
-  const goodsNow = typedGoods ?? 0;
-  const total = (typedProduce ?? 0) + goodsNow;
+  const goodsNow = amounts.goods.value ?? 0;
+  const split = amounts.valid && amounts.total > limit ? splitAmount(amounts.total, limit) : null;
   return (
     <div className="amount-parts amount-edit">
-      {field("פירות וירקות", produce, setProduce, "פירות וירקות")}
+      {field("פירות וירקות", amounts.produce, "פירות וירקות")}
       {field(
         <>
           מוצרים כלליים <small>כולל מע״מ</small>
         </>,
-        goods,
-        setGoods,
+        amounts.goods,
         "מוצרים כלליים כולל מע״מ",
       )}
-      {goodsNow > 0 && typedProduce !== undefined && (
+      {amounts.valid && (goodsNow > 0 || split) && (
         <span className="amount-split">
           <span>
-            לחיוב <strong>{formatMoney(total)}</strong>
+            לחיוב <strong>{formatMoney(amounts.total)}</strong>
           </span>
-          <span>מתוכם מע״מ {formatMoney(vatPart(goodsNow, percent))}</span>
+          {goodsNow > 0 && <span>מתוכם מע״מ {formatMoney(vatPart(goodsNow, vatPercent))}</span>}
+          {split && (
+            <span className="split-note">
+              יחולק ל-{split.length} חיובים: <bdi>{formatSum(split)}</bdi>
+            </span>
+          )}
         </span>
       )}
     </div>
+  );
+}
+
+/** The bill's amounts: typed until it is charged, then what was charged and in how many parts. */
+function AmountCell({ row, vatPercent, limit, onSaved }: Omit<RowProps, "onAdd" | "onChanged"> & { onSaved: () => void }) {
+  const editable = (row.status === "pending" || row.status === "failed") && row.parts.length === 1;
+  const percent = row.vat_percent ?? vatPercent;
+  const amounts = useAmounts(row.produce_amount, row.goods_amount);
+  const { produce, goods } = amounts;
+
+  // Only the part that changed on the server is reset, so typing in the other field survives a reload.
+  useEffect(() => produce.set(toField(row.produce_amount)), [row.produce_amount]);
+  useEffect(() => goods.set(toField(row.goods_amount)), [row.goods_amount]);
+
+  if (!editable) {
+    if (row.amount == null) return <span className="amount">—</span>;
+    const split = row.parts.length > 1;
+    return (
+      <div className="amount-parts">
+        <span className="amount">{formatMoney(row.amount)}</span>
+        {(split || !!row.goods_amount) && (
+          <span className="amount-split">
+            {split &&
+              (isPartial(row) ? (
+                <>
+                  <span className="part-ok">
+                    <CheckIcon size={13} /> חויבו {formatMoney(row.charged_amount)}
+                  </span>
+                  <span className="part-left">נשארו {formatMoney(leftToCharge(row))}</span>
+                </>
+              ) : (
+                <span>
+                  {row.parts.length} חיובים: <bdi>{formatSum(row.parts.map((p) => p.amount ?? 0))}</bdi>
+                </span>
+              ))}
+            {!!row.goods_amount && (
+              <>
+                {!!row.produce_amount && <span>פירות וירקות {formatMoney(row.produce_amount)}</span>}
+                <span>מוצרים כלליים {formatMoney(row.goods_amount)}</span>
+                <span>מתוכם מע״מ {formatMoney(vatPart(row.goods_amount, percent))}</span>
+              </>
+            )}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  const save = async () => {
+    if (produce.value === undefined || goods.value === undefined) {
+      toast("סכום לא תקין", "error");
+      if (produce.value === undefined) produce.set(toField(row.produce_amount));
+      if (goods.value === undefined) goods.set(toField(row.goods_amount));
+      return;
+    }
+    if (produce.value === row.produce_amount && goods.value === row.goods_amount) return;
+    try {
+      await api.updateAmounts(row.id, { produce_amount: produce.value, goods_amount: goods.value });
+      onSaved();
+    } catch (err) {
+      toastError(err);
+      produce.set(toField(row.produce_amount));
+      goods.set(toField(row.goods_amount));
+    }
+  };
+
+  return <AmountFields amounts={amounts} name={row.client.name} vatPercent={percent} limit={limit} onDone={save} />;
+}
+
+/** Charges a bill and says how it went. Several charges run in the background, and the page follows them. */
+async function chargeBill(row: Charge) {
+  const result = await api.chargeOne(row.id);
+  if (result.status === "processing") {
+    toast(`מחייבים את ${row.client.name}…`);
+    window.dispatchEvent(new Event(CHARGES_STARTED));
+  } else if (isDone(result)) toast(`${row.client.name} חויב`);
+  // A failure pops up as a charge alert, like the ones from "charge all".
+  else if (!reportCharges([result])) toast(result.error ?? "החיוב נכשל", "error");
+}
+
+/** Another charge in the same month for a kindergarten that was already charged. */
+function AddCharge({
+  to,
+  charged,
+  vatPercent,
+  limit,
+  onClose,
+  onChanged,
+}: {
+  to: Charge;
+  charged: number;
+  vatPercent: number;
+  limit: number;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const wa = useWhatsApp();
+  const amounts = useAmounts(null, null);
+  const [busy, setBusy] = useState(false);
+  const ready = amounts.valid && amounts.total > 0;
+
+  const charge = async () => {
+    setBusy(true);
+    try {
+      const added = await api.addCharge(to.month, to.client.id, {
+        produce_amount: amounts.produce.value ?? null,
+        goods_amount: amounts.goods.value ?? null,
+      });
+      await chargeBill(added);
+    } catch (err) {
+      toastError(err);
+    }
+    // Even when the charge failed: the bill was added, and its row offers to try again or cancel.
+    onChanged();
+    onClose();
+  };
+
+  return (
+    <Modal
+      title={`חיוב נוסף · ${to.client.name}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            ביטול
+          </button>
+          <button className="btn btn-primary" onClick={charge} disabled={busy || !ready}>
+            {busy ? (
+              <>
+                <span className="spinner" aria-hidden /> מחייב…
+              </>
+            ) : (
+              <>חיוב {ready && formatMoney(amounts.total)}</>
+            )}
+          </button>
+        </>
+      }
+    >
+      <p className="add-lead">
+        עוד חיוב לחודש {monthLabel(to.month)}, עם חשבונית משלו. עד עכשיו חויבו החודש <strong>{formatMoney(charged)}</strong>.
+      </p>
+      <AmountFields amounts={amounts} name={to.client.name} vatPercent={vatPercent} limit={limit} />
+      {to.client.auto_whatsapp && wa && !wa.linked && <NoWhatsAppWarning />}
+    </Modal>
   );
 }
 
@@ -543,23 +734,47 @@ function RowActions({ row, onChanged }: { row: Charge; onChanged: () => void }) 
 
   const doCharge = () =>
     run(async () => {
-      if (row.status === "failed" && row.error?.includes("לא ידוע")) {
+      if (row.status === "failed" && unknown) {
         if (!window.confirm("ייתכן שהחיוב הקודם עבר. בדקתם ב-Grow שהגן לא חויב?")) return;
       }
-      const result = await api.chargeOne(row.id);
-      if (result.status === "charged") toast(`${row.client.name} חויב`);
-      // A failure pops up as a charge alert, like the ones from "charge all".
-      else if (!reportCharges([result])) toast(result.error ?? "החיוב נכשל", "error");
+      await chargeBill(row);
     });
+
+  const unknown = !!row.error?.includes("לא ידוע");
+  const partial = isPartial(row);
+  const drop = () => {
+    const question = partial
+      ? `לוותר על ${formatMoney(leftToCharge(row))} שעוד לא חויבו? מה שכבר חויב נשאר.`
+      : `לבטל את החיוב הנוסף של ${row.client.name}?`;
+    if (!window.confirm(question)) return;
+    run(async () => {
+      await api.dropCharge(row.id);
+      toast(partial ? "היתרה בוטלה" : "החיוב הנוסף בוטל");
+    });
+  };
 
   switch (row.status) {
     case "pending":
     case "failed":
       return (
         <>
-          <button className="btn btn-sm" disabled={busy || !row.amount} onClick={chargeOne}>
-            {busy ? "מחייב…" : row.status === "failed" ? "חיוב חוזר" : "חיוב"}
-          </button>
+          <div className="charge-actions">
+            {partial && readyParts(row).length > 0 && <InvoiceThumb row={row} onChanged={onChanged} />}
+            <button className="btn btn-sm" disabled={busy || !row.amount} onClick={chargeOne}>
+              {busy
+                ? "מחייב…"
+                : partial
+                  ? `חיוב היתרה ${formatMoney(leftToCharge(row))}`
+                  : row.status === "failed"
+                    ? "חיוב חוזר"
+                    : "חיוב"}
+            </button>
+            {(partial || row.bill_no > 1) && !unknown && (
+              <button className="btn btn-sm btn-ghost" disabled={busy} onClick={drop}>
+                {partial ? "ויתור" : "ביטול"}
+              </button>
+            )}
+          </div>
           {warnNoWhatsApp && (
             <Modal
               title={`חיוב ${row.client.name}`}
@@ -601,7 +816,13 @@ function RowActions({ row, onChanged }: { row: Charge; onChanged: () => void }) 
   }
 }
 
-/** Emails the invoice to the business's Brother printer, which prints it. */
+/** "The invoice of X was sent", or "the 2 invoices of X were sent". */
+const invoicesOf = (row: Charge) => {
+  const count = readyParts(row).length;
+  return count > 1 ? `${count} החשבוניות של ${row.client.name} נשלחו` : `החשבונית של ${row.client.name} נשלחה`;
+};
+
+/** Emails the bill's invoices to the business's Brother printer, which prints them. */
 function PrintAction({ row, compact = false }: { row: Charge; compact?: boolean }) {
   const [busy, setBusy] = useState(false);
 
@@ -609,7 +830,7 @@ function PrintAction({ row, compact = false }: { row: Charge; compact?: boolean 
     setBusy(true);
     try {
       await api.printInvoice(row.id);
-      toast(`החשבונית של ${row.client.name} נשלחה למדפסת`);
+      toast(`${invoicesOf(row)} למדפסת`);
     } catch (err) {
       toastError(err);
     } finally {
@@ -645,7 +866,7 @@ function EmailAction({ row, onChanged, compact = false }: { row: Charge; onChang
     setBusy(true);
     try {
       await api.emailInvoice(row.id);
-      toast(`החשבונית של ${row.client.name} נשלחה במייל`);
+      toast(`${invoicesOf(row)} במייל`);
     } catch (err) {
       toastError(err);
     } finally {
@@ -703,11 +924,11 @@ function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void
     }
   };
 
-  const upload = async (file: File | undefined) => {
+  const upload = async (partId: number, file: File | undefined) => {
     if (!file) return;
     setBusy("upload");
     try {
-      await api.uploadInvoice(row.id, file);
+      await api.uploadInvoice(partId, file);
       toast("החשבונית נשמרה");
     } catch (err) {
       toastError(err);
@@ -717,8 +938,10 @@ function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void
     }
   };
 
+  const missing = row.parts.filter((p) => !p.has_invoice);
   return (
     <div className="invoice-actions">
+      {readyParts(row).length > 0 && <InvoiceThumb row={row} onChanged={onChanged} />}
       <button className="btn btn-sm" disabled={!!busy} onClick={fetchAgain}>
         {busy === "fetch" ? (
           <>
@@ -728,19 +951,26 @@ function MissingInvoice({ row, onChanged }: { row: Charge; onChanged: () => void
           "הבאת חשבונית"
         )}
       </button>
-      <label className={busy ? "btn btn-sm btn-ghost is-disabled" : "btn btn-sm btn-ghost"} title="PDF או תמונה של החשבונית">
-        {busy === "upload" ? "מעלה…" : "העלאה"}
-        <input
-          type="file"
-          accept="application/pdf,image/*"
-          className="visually-hidden"
-          disabled={!!busy}
-          onChange={(e) => {
-            upload(e.target.files?.[0]);
-            e.target.value = "";
-          }}
-        />
-      </label>
+      {missing.map((part) => (
+        <label
+          key={part.id}
+          className={busy ? "btn btn-sm btn-ghost is-disabled" : "btn btn-sm btn-ghost"}
+          title="PDF או תמונה של החשבונית"
+        >
+          {busy === "upload" ? "מעלה…" : row.parts.length > 1 ? `העלאת ${row.parts.indexOf(part) + 1}` : "העלאה"}
+          <input
+            type="file"
+            accept="application/pdf,image/*"
+            className="visually-hidden"
+            disabled={!!busy}
+            aria-label={`העלאת חשבונית על ${formatMoney(part.amount ?? 0)} של ${row.client.name}`}
+            onChange={(e) => {
+              upload(part.id, e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </label>
+      ))}
     </div>
   );
 }
@@ -761,7 +991,7 @@ function SendAction({ row, onChanged, short = false }: { row: Charge; onChanged:
   const wa = useWhatsApp();
   const [busy, setBusy] = useState(false);
 
-  if (row.status === "sent") return <SentLabel short={short} />;
+  if (row.status === "sent") return <SentLabel short={short} many={row.parts.length > 1} />;
   if (row.wa_state === "queued" || row.wa_state === "sending") {
     return (
       <span className="sending-label">
@@ -795,10 +1025,10 @@ function SendAction({ row, onChanged, short = false }: { row: Charge; onChanged:
   );
 }
 
-function SentLabel({ short = false }: { short?: boolean }) {
+function SentLabel({ short = false, many = false }: { short?: boolean; many?: boolean }) {
   return (
     <span className="sent-label">
-      <CheckIcon /> <Label long="תמונת החשבונית נשלחה" short={short && "נשלח בוואטסאפ"} />
+      <CheckIcon /> <Label long={many ? "החשבוניות נשלחו" : "תמונת החשבונית נשלחה"} short={short && "נשלח בוואטסאפ"} />
     </span>
   );
 }
@@ -811,22 +1041,39 @@ function WhatsAppLink({ id, short = false }: { id: number; short?: boolean }) {
   );
 }
 
+/** The bill's invoices as one small stack; it opens them in one dialog, a tab for each. */
 function InvoiceThumb({ row, onChanged }: { row: Charge; onChanged: () => void }) {
   const [open, setOpen] = useState(false);
-  const fileName = `invoice-${row.month}-${row.id}.png`;
+  const { ready, part, tabs } = useInvoiceTabs(row);
+  if (!part) return null;
+  const many = ready.length > 1;
+  const label = many ? `הצגת ${ready.length} החשבוניות של ${row.client.name}` : `הצגת החשבונית של ${row.client.name}`;
   return (
     <>
-      <button className="thumb" onClick={() => setOpen(true)} aria-label={`הצגת החשבונית של ${row.client.name}`}>
-        <img src={api.invoiceThumbUrl(row.id, row.invoice_key)} alt="" loading="lazy" />
+      <button className={many ? "thumb-stack" : "thumb"} onClick={() => setOpen(true)} aria-label={label}>
+        {many ? (
+          <>
+            {ready.slice(0, 2).map((p) => (
+              <span key={p.id} className="thumb">
+                <img src={api.invoiceThumbUrl(p.id, p.invoice_key)} alt="" loading="lazy" />
+              </span>
+            ))}
+            <span className="thumb-count" aria-hidden>
+              {ready.length}
+            </span>
+          </>
+        ) : (
+          <img src={api.invoiceThumbUrl(part.id, part.invoice_key)} alt="" loading="lazy" />
+        )}
       </button>
       {open && (
         <Modal
-          title={`חשבונית · ${row.client.name}`}
+          title={`${row.parts.length > 1 ? "חשבוניות" : "חשבונית"} · ${row.client.name}`}
           onClose={() => setOpen(false)}
           wide
           footer={
             <>
-              <a className="btn" href={api.invoiceUrl(row.id, row.invoice_key)} download={fileName}>
+              <a className="btn" href={api.invoiceUrl(part.id, part.invoice_key)} download={invoiceFileName(row, part)}>
                 הורדה
               </a>
               <PrintAction row={row} />
@@ -835,7 +1082,8 @@ function InvoiceThumb({ row, onChanged }: { row: Charge; onChanged: () => void }
             </>
           }
         >
-          <ZoomImage src={api.invoiceUrl(row.id, row.invoice_key)} alt={`חשבונית ${row.client.name}`} />
+          {tabs}
+          <InvoiceImage row={row} part={part} />
         </Modal>
       )}
     </>
@@ -871,7 +1119,8 @@ function ConfirmChargeAll({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const total = chargeable.reduce((sum, r) => sum + (r.amount ?? 0), 0);
+  const total = chargeable.reduce((sum, r) => sum + leftToCharge(r), 0);
+  const split = chargeable.filter((r) => leftToCharge(r) > data.charge_limit);
   const noAmount = data.rows.filter((r) => r.status === "pending" && !r.amount);
   const noCard = chargeable.filter((r) => !r.client.has_card_token);
   return (
@@ -890,8 +1139,16 @@ function ConfirmChargeAll({
       }
     >
       <p className="lead">
-        {chargeable.length} גנים יחויבו עכשיו לחודש {monthLabel(data.month)}, בסך הכל <strong>{formatMoney(total)}</strong>.
+        {new Set(chargeable.map((r) => r.client.id)).size} גנים יחויבו עכשיו לחודש {monthLabel(data.month)}, בסך הכל <strong>{formatMoney(total)}</strong>.
       </p>
+      {split.length > 0 && (
+        <p className="note block note-info">
+          מעל {formatMoney(data.charge_limit)}, ולכן יחולקו לכמה חיובים:{" "}
+          {split
+            .map((r) => `${r.client.name} (${splitAmount(leftToCharge(r), data.charge_limit).length} חיובים)`)
+            .join(", ")}
+        </p>
+      )}
       {noWhatsApp && <NoWhatsAppWarning />}
       {noAmount.length > 0 && (
         <p className="note note-warn block">

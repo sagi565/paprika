@@ -4,6 +4,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .models import Charge
+from .services import bills
 
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
@@ -92,18 +93,36 @@ def _float(value) -> float | None:
     return float(value) if value is not None else None
 
 
+class ChargePart(BaseModel):
+    """One charge in Grow, with its own invoice."""
+
+    id: int
+    amount: float | None
+    status: str
+    invoice_error: str | None
+    has_invoice: bool
+    invoice_key: str | None  # changes when the invoice image is replaced (cache busting)
+    grow_transaction_id: str | None
+
+
 class ChargeOut(BaseModel):
+    """A bill as the site shows it: one line, whose amounts, status and times cover all its parts
+    (services/bills.py). `id` is its first part's; an action on it acts on the whole bill."""
+
     id: int
     month: str
+    bill_no: int  # 1: the month's regular bill; 2 and up: more bills in the same month
     amount: float | None  # what is charged: produce_amount + goods_amount
     produce_amount: float | None  # fruit and vegetables, no VAT
     goods_amount: float | None  # general products, VAT included
+    charged_amount: float  # what was charged so far: less than amount when only some parts went through
     vat_percent: float | None  # the VAT rate when it was charged (None before)
     status: str
     error: str | None
     invoice_error: str | None
-    has_invoice: bool
-    invoice_key: str | None  # changes when the invoice image is replaced (cache busting)
+    has_invoice: bool  # every part has its invoice
+    invoice_key: str | None  # the first part's
+    parts: list[ChargePart]
     wa_state: str | None  # direct WhatsApp send: queued / sending / failed
     wa_error: str | None
     wa_failed_at: datetime | None  # each WhatsApp failure pops up once per device, keyed by it
@@ -119,32 +138,66 @@ class ChargeOut(BaseModel):
     client: ClientBrief
 
     @classmethod
-    def of(cls, ch: Charge) -> "ChargeOut":
+    def of(cls, rows: list[Charge]) -> "ChargeOut":
+        """`rows`: every part of one bill, in order."""
+        first = rows[0]
+
+        def total(values) -> float | None:
+            known = [v for v in values if v is not None]
+            return float(sum(known)) if known else None
+
+        def one(values):
+            return next((v for v in values if v is not None), None)
+
+        def latest(values) -> datetime | None:
+            return max((v for v in values if v is not None), default=None)
+
+        def when_all(values) -> datetime | None:
+            """When it was done for the last part; None while one is still missing."""
+            values = list(values)
+            return None if None in values else max(values)
+
+        done = [ch for ch in rows if ch.status in bills.DONE]
+        wa_states = {ch.wa_state for ch in rows}
         return cls(
-            id=ch.id,
-            month=ch.month,
-            amount=_float(ch.amount),
-            produce_amount=_float(ch.produce_amount),
-            goods_amount=_float(ch.goods_amount),
-            vat_percent=_float(ch.vat_percent),
-            status=ch.status,
-            error=ch.error,
-            invoice_error=ch.invoice_error,
-            has_invoice=bool(ch.invoice_image),
-            invoice_key=ch.invoice_image,
-            wa_state=ch.wa_state,
-            wa_error=ch.wa_error,
-            wa_failed_at=ch.wa_failed_at,
-            grow_transaction_id=ch.grow_transaction_id,
-            failed_at=ch.failed_at,
-            emailed_at=ch.emailed_at,
-            emailed_to=ch.emailed_to,
-            printed_at=ch.printed_at,
-            print_error=ch.print_error,
-            charged_at=ch.charged_at,
-            sent_at=ch.sent_at,
-            updated_at=ch.updated_at,
-            client=ClientBrief.model_validate(ch.client),
+            id=first.id,
+            month=first.month,
+            bill_no=first.bill_no,
+            amount=total(ch.amount for ch in rows),
+            produce_amount=total(ch.produce_amount for ch in rows),
+            goods_amount=total(ch.goods_amount for ch in rows),
+            charged_amount=total(ch.amount for ch in done) or 0,
+            vat_percent=_float(one(ch.vat_percent for ch in rows)),
+            status=bills.status_of(rows),
+            error=one(ch.error for ch in rows),
+            invoice_error=one(ch.invoice_error for ch in done if not ch.invoice_image),
+            has_invoice=all(ch.invoice_image for ch in rows),
+            invoice_key=first.invoice_image,
+            parts=[
+                ChargePart(
+                    id=ch.id,
+                    amount=_float(ch.amount),
+                    status=ch.status,
+                    invoice_error=ch.invoice_error,
+                    has_invoice=bool(ch.invoice_image),
+                    invoice_key=ch.invoice_image,
+                    grow_transaction_id=ch.grow_transaction_id,
+                )
+                for ch in rows
+            ],
+            wa_state=next((s for s in ("sending", "queued", "failed") if s in wa_states), None),
+            wa_error=one(ch.wa_error for ch in rows),
+            wa_failed_at=latest(ch.wa_failed_at for ch in rows),
+            grow_transaction_id=first.grow_transaction_id,
+            failed_at=latest(ch.failed_at for ch in rows),
+            emailed_at=when_all(ch.emailed_at for ch in rows),
+            emailed_to=first.emailed_to,
+            printed_at=when_all(ch.printed_at for ch in rows),
+            print_error=one(ch.print_error for ch in rows),
+            charged_at=latest(ch.charged_at for ch in rows),
+            sent_at=latest(ch.sent_at for ch in rows),
+            updated_at=max(ch.updated_at for ch in rows),
+            client=ClientBrief.model_validate(first.client),
         )
 
 
@@ -153,6 +206,8 @@ class ChargeDetail(ChargeOut):
 
 
 class MonthSummary(BaseModel):
+    """Counts of bills, except `clients`: a kindergarten may have more than one in a month."""
+
     clients: int
     total_amount: float
     pending_count: int
@@ -178,6 +233,7 @@ class MonthOut(BaseModel):
     rows: list[ChargeOut]
     summary: MonthSummary
     vat: VatOut
+    charge_limit: float  # a bill above it is split into several charges
 
 
 class ChargeAlerts(BaseModel):
@@ -195,6 +251,12 @@ class ChargeUpdate(BaseModel):
 
     produce_amount: float | None = Field(default=None, ge=0, le=1_000_000)
     goods_amount: float | None = Field(default=None, ge=0, le=1_000_000)
+
+
+class ExtraCharge(ChargeUpdate):
+    """One more bill for a kindergarten that was already charged this month."""
+
+    client_id: int
 
 
 class SentUpdate(BaseModel):

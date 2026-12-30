@@ -21,15 +21,17 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from PIL import Image
-from sqlalchemy import func, or_, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from ..config import settings
 from ..db import SessionLocal
 from ..models import Charge, ChargeStatus, InvoiceImage, WhatsAppSession
+from . import bills
 
 log = logging.getLogger(__name__)
 
@@ -364,15 +366,31 @@ def logout() -> None:
 # ---------- sending ----------
 
 
-def caption(ch: Charge) -> str:
-    from .billing import month_label  # billing imports nothing from here; avoids a cycle at import time
+def _money(amount: Decimal) -> str:
+    return f"{amount:,.2f}".removesuffix(".00") + " ₪"
 
+
+def caption(ch: Charge, batch: list[Charge], bill: list[Charge]) -> str:
+    """The text under an invoice. `batch` is what goes out now, in order: the first photo carries the
+    message for all of them, and the others only say which they are. `bill`: every part of the bill."""
+    from .billing import month_label  # billing imports this module; avoids a cycle at import time
+
+    place = f"{[c.id for c in bill].index(ch.id) + 1} מתוך {len(bill)}"
+    amount = f" ({_money(ch.amount)})" if ch.amount is not None else ""
+    if ch.id != batch[0].id:
+        return f"חשבונית {place}{amount}"
     hello = f"שלום {ch.client.contact_name}," if ch.client.contact_name else "שלום,"
-    amount = ""
-    if ch.amount is not None:
-        value = float(ch.amount)
-        amount = f" ({value:,.0f} ₪)" if value == int(value) else f" ({value:,.2f} ₪)"
-    return f"{hello}\nמצורפת החשבונית של {settings.business_name} לחודש {month_label(ch.month)}{amount}.\nתודה!"
+    about = f"של {settings.business_name} לחודש {month_label(ch.month)}"
+    if len(batch) > 1:
+        amounts = [c.amount or Decimal(0) for c in batch]
+        line = f"מצורפות {len(batch)} חשבוניות {about}, סך הכל {_money(sum(amounts))} ({' + '.join(map(_money, amounts))})"
+    elif len(bill) > 1:
+        line = f"מצורפת חשבונית {place} {about}{amount}"
+    elif ch.bill_no > 1:
+        line = f"מצורפת חשבונית נוספת {about}{amount}"
+    else:
+        line = f"מצורפת החשבונית {about}{amount}"
+    return f"{hello}\n{line}.\nתודה!"
 
 
 def _as_jpeg(png: bytes) -> bytes:
@@ -383,8 +401,8 @@ def _as_jpeg(png: bytes) -> bytes:
     return buf.getvalue()
 
 
-def send_image(phone: str, image_png: bytes, text: str) -> str | None:
-    """Send one photo with a caption. Returns WhatsApp's message id. Raises WhatsAppError."""
+def send_image(phone: str, image_png: bytes, text: str, gap: float = SEND_GAP) -> str | None:
+    """Send one photo with a caption, at least `gap` seconds after the last one. Returns WhatsApp's message id. Raises WhatsAppError."""
     to = international(phone)
     if not re.fullmatch(r"9725\d{8}", to):
         raise WhatsAppError("לגן אין מספר נייד (05X), ולכן אי אפשר לשלוח לו בוואטסאפ. עדכנו את הטלפון בעמוד הגנים.")
@@ -394,8 +412,8 @@ def send_image(phone: str, image_png: bytes, text: str) -> str | None:
             if db.get(WhatsAppSession, 1) is None:
                 raise WhatsAppError(NOT_LINKED)
         # Sends from any thread (a batch, the automatic sends after a charge run) are spaced out:
-        # WhatsApp flags rapid-fire senders.
-        wait = SEND_GAP - (time.monotonic() - _last_send)
+        # WhatsApp flags rapid-fire senders. The invoices of one bill follow each other at once.
+        wait = gap - (time.monotonic() - _last_send)
         if wait > 0:
             time.sleep(wait)
         _last_send = time.monotonic()
@@ -444,57 +462,69 @@ def claim(db: Session, *conditions) -> list[int]:
 
 
 def send_many(charge_ids: list[int]) -> None:
-    for charge_id in charge_ids:  # send_image spaces the sends out
-        send_charge(charge_id)
+    """Send queued rows' invoices, each bill's together and in order. Runs in background tasks."""
+    with SessionLocal() as db:
+        rows = db.scalars(select(Charge).where(Charge.id.in_(charge_ids)).order_by(*bills.ORDER))
+        batches = [[ch.id for ch in bill] for bill in bills.group(rows)]
+    for batch in batches:  # send_image spaces the sends out
+        for i, charge_id in enumerate(batch):
+            error = _send_charge(charge_id, batch)
+            if error:
+                _skip(batch[i + 1 :], error)
+                break
 
 
-def auto_send(db: Session, ch: Charge) -> None:
-    """Queue the charge's invoice for the kindergarten's WhatsApp, if the kindergarten asked for
-    it (clients.auto_whatsapp, on by default): once per charge, as soon as the invoice arrives,
-    whichever way (Grow's notification, the retry, the owner's upload). The send itself runs in
-    its own thread, so a charge run isn't slowed down by it. A failure (WhatsApp not linked, no
-    mobile number...) lands on the row like a manual send's, and pops up on every open device."""
-    if not ch.client.auto_whatsapp or ch.wa_auto_at is not None or ch.status != ChargeStatus.CHARGED:
-        return
-    ch.wa_auto_at = datetime.now(timezone.utc)
-    db.flush()
-    if claim(db, Charge.id == ch.id):
-        threading.Thread(target=send_charge, args=(ch.id,), name=f"wa-auto-{ch.id}", daemon=True).start()
-        log.info("Invoice of charge %s queued for WhatsApp automatically", ch.id)
+def auto_send(db: Session, rows: list[Charge]) -> None:
+    """Queue a bill's invoices for the kindergarten's WhatsApp (clients.auto_whatsapp; see
+    billing.invoice_arrived). The send itself runs in its own thread, so a charge run isn't slowed
+    down by it. A failure (WhatsApp not linked, no mobile number...) lands on the rows like a manual
+    send's, and pops up on every open device."""
+    ids = claim(db, Charge.id.in_([ch.id for ch in rows]))
+    if ids:
+        threading.Thread(target=send_many, args=(ids,), name=f"wa-auto-{ids[0]}", daemon=True).start()
+        log.info("Invoices of charges %s queued for WhatsApp automatically", ids)
 
 
 def _failed(ch: Charge, error: str) -> None:
     ch.wa_state, ch.wa_error, ch.wa_failed_at = "failed", error, datetime.now(timezone.utc)
 
 
-def send_charge(charge_id: int) -> None:
-    """Send one queued row's invoice to the kindergarten. Runs in background tasks."""
+def _skip(charge_ids: list[int], error: str) -> None:
+    """The bill's earlier invoice didn't go out, so these weren't tried."""
+    with SessionLocal() as db:
+        for ch in db.scalars(select(Charge).where(Charge.id.in_(charge_ids), Charge.wa_state == "queued")):
+            _failed(ch, error)
+        db.commit()
+
+
+def _send_charge(charge_id: int, batch: list[int]) -> str | None:
+    """Send one queued row's invoice to the kindergarten. Returns the error, or None."""
     with SessionLocal() as db:
         ch = db.get(Charge, charge_id, options=[joinedload(Charge.client)])
         if ch is None or ch.wa_state != "queued":
-            return
+            return None
         img = db.get(InvoiceImage, ch.id)
         if img is None:
             _failed(ch, "אין תמונת חשבונית")
             db.commit()
-            return
+            return ch.wa_error
         ch.wa_state = "sending"
         db.commit()
+        bill = bills.rows_of(db, ch)
+        text = caption(ch, [c for c in bill if c.id in batch], bill)
         try:
-            message_id = send_image(ch.client.phone, img.image, caption(ch))
-        except WhatsAppError as exc:
-            _failed(ch, str(exc))
+            message_id = send_image(ch.client.phone, img.image, text, gap=SEND_GAP if charge_id == batch[0] else 0)
+        except Exception as exc:
+            if not isinstance(exc, WhatsAppError):
+                log.exception("WhatsApp send failed unexpectedly (charge %s)", charge_id)
+            _failed(ch, str(exc) if isinstance(exc, WhatsAppError) else "השליחה נכשלה. " + UNSURE_HINT)
             db.commit()
-            return
-        except Exception:
-            log.exception("WhatsApp send failed unexpectedly (charge %s)", charge_id)
-            _failed(ch, "השליחה נכשלה. " + UNSURE_HINT)
-            db.commit()
-            return
+            return ch.wa_error
         ch.status, ch.sent_at = ChargeStatus.SENT, datetime.now(timezone.utc)
         ch.wa_state, ch.wa_error, ch.wa_message_id = None, None, message_id
         db.commit()
         log.info("Invoice of charge %s sent on WhatsApp", charge_id)
+        return None
 
 
 def recover_interrupted(db: Session) -> None:

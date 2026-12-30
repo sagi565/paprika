@@ -9,11 +9,12 @@ from ..auth import require_auth
 from ..db import get_db
 from ..models import Charge, ChargeStatus, Client
 from ..schemas import ClientCounts, CurrentMonth, DashboardOut, MonthRevenue, TopClient, YearRevenue
+from ..services import bills
 from ..services.billing import LISTED, ensure_month_rows, shift_month
 
 router = APIRouter(tags=["dashboard"], dependencies=[Depends(require_auth)])
 
-DONE = (ChargeStatus.CHARGED, ChargeStatus.SENT)
+DONE = bills.DONE
 
 
 @router.get("/dashboard", response_model=DashboardOut)
@@ -24,19 +25,18 @@ def dashboard(months: int = Query(12, ge=3, le=36), db: Session = Depends(get_db
     ensure_month_rows(db, current)
 
     revenue: dict[str, float] = defaultdict(float)
-    charged: dict[str, int] = defaultdict(int)
-    for month, amount in db.execute(
-        select(Charge.month, Charge.amount).where(Charge.month.in_(window), Charge.status.in_(DONE))
+    charged: dict[str, set[int]] = defaultdict(set)  # the kindergartens charged each month
+    for month, client_id, amount in db.execute(
+        select(Charge.month, Charge.client_id, Charge.amount).where(Charge.month.in_(window), Charge.status.in_(DONE))
     ):
         revenue[month] += float(amount or 0)
-        charged[month] += 1
+        charged[month].add(client_id)
 
-    this_month = db.execute(
-        select(Charge.status, Charge.amount).join(Charge.client).where(Charge.month == current, LISTED)
-    ).all()
+    this_month = db.scalars(select(Charge).join(Charge.client).where(Charge.month == current, LISTED)).all()
+    statuses_now = [bills.status_of(bill) for bill in bills.group(this_month)]
 
     def count(*statuses: str) -> int:
-        return sum(1 for s, _ in this_month if s in statuses)
+        return sum(1 for s in statuses_now if s in statuses)
 
     year_rows = db.execute(
         select(Charge.month, func.sum(Charge.amount))
@@ -66,11 +66,11 @@ def dashboard(months: int = Query(12, ge=3, le=36), db: Session = Depends(get_db
     )
 
     return DashboardOut(
-        months=[MonthRevenue(month=m, revenue=revenue[m], charged_count=charged[m]) for m in window],
+        months=[MonthRevenue(month=m, revenue=revenue[m], charged_count=len(charged[m])) for m in window],
         current=CurrentMonth(
             month=current,
-            clients=len(this_month),
-            total_amount=sum(float(a or 0) for _, a in this_month),
+            clients=len({ch.client_id for ch in this_month}),
+            total_amount=sum(float(ch.amount or 0) for ch in this_month),
             charged_amount=revenue[current],
             charged_count=count(*DONE),
             pending_count=count(ChargeStatus.PENDING, ChargeStatus.PROCESSING),

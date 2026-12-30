@@ -54,6 +54,11 @@ NEW_COLUMNS = (
     # Before the split, every charge was one line, "פירות וירקות": its amount is that part.
     "UPDATE charges SET produce_amount = amount"
     " WHERE amount IS NOT NULL AND produce_amount IS NULL AND goods_amount IS NULL",
+    # A month can have several bills per kindergarten, and a bill several parts (services/bills.py).
+    "ALTER TABLE charges ADD COLUMN IF NOT EXISTS bill_no INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE charges ADD COLUMN IF NOT EXISTS part_no INTEGER NOT NULL DEFAULT 1",
+    "CREATE UNIQUE INDEX IF NOT EXISTS charges_bill_part_key ON charges (client_id, month, bill_no, part_no)",
+    "ALTER TABLE charges DROP CONSTRAINT IF EXISTS charges_client_id_month_key",
 )
 
 

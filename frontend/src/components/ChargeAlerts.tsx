@@ -67,7 +67,7 @@ const KINDS: { kind: Kind; key: (c: Charge) => string; matches: (c: Charge) => b
   {
     kind: "whatsapp",
     key: (c) => `wa:${c.id}@${c.wa_failed_at}`,
-    matches: (c) => c.status === "charged" && c.wa_state === "failed" && recent(c.wa_failed_at),
+    matches: (c) => (c.status === "charged" || c.charged_amount > 0) && c.wa_state === "failed" && recent(c.wa_failed_at),
   },
 ];
 
@@ -199,7 +199,9 @@ function AlertCard({ alert }: { alert: Alert }) {
       ? `החשבונית של ${first.client.name} לא נשלחה בוואטסאפ`
       : `${charges.length} חשבוניות לא נשלחו בוואטסאפ`
     : one
-      ? `החיוב של ${first.client.name} לא עבר`
+      ? first.charged_amount > 0
+        ? `החיוב של ${first.client.name} עבר רק בחלקו`
+        : `החיוב של ${first.client.name} לא עבר`
       : `${charges.length} חיובים לא עברו`;
 
   return (
@@ -227,6 +229,7 @@ function AlertCard({ alert }: { alert: Alert }) {
             <span className="alert-meta">
               {monthLabel(first.month)}
               {first.amount ? ` · ${formatMoney(first.amount)}` : ""}
+              {!wa && first.charged_amount > 0 && ` · חויבו ${formatMoney(first.charged_amount)}`}
             </span>
           )}
           {notLinked ? (

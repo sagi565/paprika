@@ -4,36 +4,41 @@ import { api, type ChargeDetail } from "../api";
 import { Brand } from "../components/Brand";
 import { Chevron } from "../components/Chevron";
 import { CheckIcon, WhatsAppIcon } from "../components/icons";
+import { InvoiceImage, invoiceFileName, readyParts, useInvoiceTabs } from "../components/Invoices";
 import { StatusBadge } from "../components/StatusBadge";
 import { toast, toastError } from "../components/toast";
-import { ZoomImage } from "../components/ZoomImage";
 import { formatMoney, formatPhone, formatShortDateTime, monthLabel, whatsappNumber } from "../format";
 import { localPhone, refreshWhatsApp, useWhatsApp } from "../whatsapp";
 
 function shareMessage(row: ChargeDetail): string {
   const hello = row.client.contact_name ? `שלום ${row.client.contact_name},` : "שלום,";
-  return `${hello} מצורפת החשבונית של פפריקה לחודש ${monthLabel(row.month)}. תודה!`;
+  const count = readyParts(row).length;
+  return `${hello} ${count > 1 ? `מצורפות ${count} החשבוניות` : "מצורפת החשבונית"} של פפריקה לחודש ${monthLabel(row.month)}. תודה!`;
 }
 
 export function Send() {
   const chargeId = Number(useParams().id);
   const navigate = useNavigate();
   const [row, setRow] = useState<ChargeDetail | null>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const { ready, part, tabs } = useInvoiceTabs(row);
   const wa = useWhatsApp();
 
   useEffect(() => {
     setRow(null);
-    setFile(null);
+    setFiles([]);
     api
       .charge(chargeId)
       .then((r) => {
         setRow(r);
-        if (!r.has_invoice) return;
-        // Load the image up front: share() must run straight from the tap, with no await before it.
-        return fetch(api.invoiceUrl(chargeId), { credentials: "same-origin" })
-          .then((res) => (res.ok ? res.blob() : Promise.reject(new Error("לא הצלחנו לטעון את החשבונית"))))
-          .then((blob) => setFile(new File([blob], `invoice-${r.month}-${r.id}.png`, { type: "image/png" })));
+        // Load the images up front: share() must run straight from the tap, with no await before it.
+        return Promise.all(
+          readyParts(r).map((p) =>
+            fetch(api.invoiceUrl(p.id, p.invoice_key), { credentials: "same-origin" })
+              .then((res) => (res.ok ? res.blob() : Promise.reject(new Error("לא הצלחנו לטעון את החשבונית"))))
+              .then((blob) => new File([blob], invoiceFileName(r, p), { type: "image/png" })),
+          ),
+        ).then(setFiles);
       })
       .catch(toastError);
   }, [chargeId]);
@@ -64,7 +69,8 @@ export function Send() {
   }
 
   const sent = row.status === "sent";
-  const canShareFile = !!file && typeof navigator.canShare === "function" && navigator.canShare({ files: [file] });
+  const many = ready.length > 1;
+  const canShareFile = files.length > 0 && typeof navigator.canShare === "function" && navigator.canShare({ files });
   const chatUrl = `https://wa.me/${whatsappNumber(row.client.phone)}?text=${encodeURIComponent(shareMessage(row))}`;
   const backTo = `/billing?m=${row.month}`;
 
@@ -92,9 +98,9 @@ export function Send() {
   };
 
   const share = async () => {
-    if (!file) return;
+    if (!files.length) return;
     try {
-      await navigator.share({ files: [file], text: shareMessage(row) });
+      await navigator.share({ files, text: shareMessage(row) });
       await markSent();
     } catch (err) {
       if ((err as DOMException).name !== "AbortError") toastError(err);
@@ -125,22 +131,23 @@ export function Send() {
         </p>
       </div>
 
-      {row.has_invoice ? (
-        <a className="invoice-frame" href={api.invoiceUrl(row.id)} target="_blank" rel="noreferrer">
-          <ZoomImage src={api.invoiceUrl(row.id)} alt={`חשבונית ${row.client.name}`} />
+      {tabs}
+      {part ? (
+        <a className="invoice-frame" href={api.invoiceUrl(part.id, part.invoice_key)} target="_blank" rel="noreferrer">
+          <InvoiceImage row={row} part={part} />
         </a>
       ) : (
         <p className="empty panel">{row.invoice_error ?? "אין עדיין תמונת חשבונית"}</p>
       )}
 
-      {row.has_invoice && (
+      {part && (
         <div className="send-actions">
           {!sent && row.wa_state === "failed" && row.wa_error && <p className="note note-bad block">{row.wa_error}</p>}
           {sent ? (
             <div className="sent-banner">
               <CheckIcon size={20} />
               <div>
-                <strong>תמונת החשבונית נשלחה</strong>
+                <strong>{many ? "החשבוניות נשלחו" : "תמונת החשבונית נשלחה"}</strong>
                 {row.sent_at && <span className="sub mono">{formatShortDateTime(row.sent_at)}</span>}
               </div>
             </div>
@@ -174,14 +181,25 @@ export function Send() {
           ) : (
             <>
               <div className="split">
-                <a className="btn btn-block" href={api.invoiceUrl(row.id)} download={`invoice-${row.month}-${row.id}.png`}>
-                  הורדת התמונה
-                </a>
+                {ready.map((p, i) => (
+                  <a
+                    key={p.id}
+                    className="btn btn-block"
+                    href={api.invoiceUrl(p.id, p.invoice_key)}
+                    download={invoiceFileName(row, p)}
+                  >
+                    {many ? `הורדת חשבונית ${i + 1}` : "הורדת התמונה"}
+                  </a>
+                ))}
                 <a className="btn btn-whatsapp btn-block" href={chatUrl} target="_blank" rel="noreferrer">
                   <WhatsAppIcon /> פתיחת הצ׳אט
                 </a>
               </div>
-              <p className="hint">מורידים את התמונה, פותחים את הצ׳אט עם הגננת ומצרפים אותה.</p>
+              <p className="hint">
+                {many
+                  ? "מורידים את החשבוניות, פותחים את הצ׳אט עם הגננת ומצרפים אותן."
+                  : "מורידים את התמונה, פותחים את הצ׳אט עם הגננת ומצרפים אותה."}
+              </p>
             </>
           )}
 

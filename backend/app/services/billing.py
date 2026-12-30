@@ -5,14 +5,16 @@ import logging
 import re
 import threading
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from ..config import settings
 from ..db import SessionLocal
-from ..models import Charge, ChargeStatus, Client, GrowInvoiceNotice
-from . import invoices, printer, relay, vat, whatsapp
+from ..models import Charge, ChargeStatus, Client, GrowInvoiceNotice, InvoiceImage
+from . import bills, invoices, printer, relay, vat, whatsapp
 from .grow import (
     DUPLICATE_UNIQUE_ID,
     MAX_UNIQUE_ID,
@@ -31,7 +33,7 @@ from .grow import (
 
 log = logging.getLogger(__name__)
 
-DONE = (ChargeStatus.CHARGED, ChargeStatus.SENT)
+DONE = bills.DONE
 INVOICE_WAITING = "Grow עוד לא שלח את החשבונית. כשהיא תגיע, היא תופיע כאן לבד. אפשר גם להעלות אותה."
 INVOICE_FAILED = "לא הצלחנו להפוך את החשבונית מ-Grow לתמונה. אפשר להעלות אותה ידנית."
 # How long the background check keeps looking for a missing invoice. It never asks Grow:
@@ -43,6 +45,8 @@ NOTICE_MATCH_DAYS = 60
 # attempt went through, Grow refuses the second and we look the first one up instead.
 UNKNOWN_OUTCOME = "החיבור ל-Grow נקטע ולא ידוע אם החיוב עבר. אפשר לחייב שוב: אם הוא כבר עבר, Grow לא יחייבו פעמיים."
 NOT_FOUND_AFTER_DUPLICATE = "הניסיון הקודם לא עבר ב-Grow. אפשר לחייב שוב."
+STOPPED = "החלק הזה עוד לא חויב, כי החלק שלפניו לא הושלם."
+NOT_STARTED = "השרת הופעל מחדש לפני שהחיוב יצא. אפשר לחייב שוב."
 PARTS_MISMATCH = "הסכומים בשורה לא מסתדרים. הקלידו אותם שוב ונסו לחייב."
 # The invoice's two lines: fresh fruit and vegetables carry no VAT; general products are typed
 # with VAT already included.
@@ -69,9 +73,12 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def charge_lines(ch: Charge) -> list[ChargeLine]:
-    """The invoice's lines for this row: one per part that has an amount."""
+def charge_lines(ch: Charge, part: int = 1, parts: int = 1) -> list[ChargeLine]:
+    """The invoice's lines for this row: one for each of its two amounts. An invoice of a bill that
+    was split says which part it is."""
     label = month_label(ch.month)
+    if parts > 1:
+        label += f", חלק {part} מתוך {parts}"
     lines = []
     if ch.produce_amount:
         lines.append(ChargeLine(f"{PRODUCE}, {label}", ch.produce_amount, VAT_EXEMPT))
@@ -94,6 +101,7 @@ LISTED = or_(
     Client.active.is_(True),
     Charge.status.not_in(ChargeStatus.CHARGEABLE),
     Charge.grow_unique_id.is_not(None),
+    Charge.part_no > 1,
 )
 ACTIVE_CLIENT = Charge.client_id.in_(select(Client.id).where(Client.active.is_(True)))
 
@@ -114,8 +122,9 @@ def ensure_month_rows(db: Session, month: str) -> None:
             db.rollback()
 
 
-def _claim(db: Session, *conditions) -> list[int]:
-    """Atomically move chargeable rows to PROCESSING so nothing is charged twice."""
+def _claim(db: Session, *conditions) -> list[list[int]]:
+    """Atomically move chargeable rows to PROCESSING so nothing is charged twice, and split those
+    above the card's limit. Returns the bills to charge, each as its rows' ids in order."""
     stmt = (
         update(Charge)
         .where(Charge.status.in_(ChargeStatus.CHARGEABLE), Charge.amount > 0, *conditions)
@@ -124,40 +133,115 @@ def _claim(db: Session, *conditions) -> list[int]:
         .execution_options(synchronize_session=False)
     )
     ids = list(db.scalars(stmt))
+    rows = db.scalars(
+        select(Charge).where(Charge.id.in_(ids)).order_by(*bills.ORDER).execution_options(populate_existing=True)
+    ).all()
+    claimed = [row for ch in rows for row in (ch, *_split(db, ch))]
+    db.flush()
+    found = [[ch.id for ch in bill] for bill in bills.group(claimed)]
     db.commit()
-    return ids
+    return found
 
 
-def claim_one(db: Session, charge_id: int) -> bool:
-    return bool(_claim(db, Charge.id == charge_id))
+def _split(db: Session, ch: Charge) -> list[Charge]:
+    """Bring a claimed row down to the card's limit and add rows for the rest. The caller commits.
+
+    A row with an outstanding Grow identifier is charged as it is: its first attempt may have gone
+    through whole, and then Grow only confirms it."""
+    if ch.amount <= settings.charge_limit or ch.grow_unique_id is not None:
+        return []
+    if (ch.produce_amount or 0) + (ch.goods_amount or 0) != ch.amount:
+        return []  # process_charge refuses it
+    first, *rest = bills.split_amounts(ch.produce_amount, ch.goods_amount, settings.charge_limit)
+    last_part = db.scalar(select(func.max(Charge.part_no)).where(*bills.same_bill(ch)))
+    _set_amounts(ch, *first)
+    added = [
+        Charge(
+            client_id=ch.client_id,
+            month=ch.month,
+            bill_no=ch.bill_no,
+            part_no=last_part + i,
+            status=ChargeStatus.PROCESSING,
+        )
+        for i in range(1, len(rest) + 1)
+    ]
+    for row, amounts in zip(added, rest):
+        _set_amounts(row, *amounts)
+    db.add_all(added)
+    return added
 
 
-def claim_month(db: Session, month: str) -> list[int]:
+def _set_amounts(ch: Charge, produce: Decimal | None, goods: Decimal | None) -> None:
+    ch.produce_amount, ch.goods_amount = produce, goods
+    ch.amount = (produce or Decimal(0)) + (goods or Decimal(0))
+
+
+def claim_bill(db: Session, ch: Charge) -> list[int]:
+    """What is left to charge of the row's bill; empty when there is nothing."""
+    found = _claim(db, *bills.same_bill(ch))
+    return found[0] if found else []
+
+
+def claim_month(db: Session, month: str) -> list[list[int]]:
     """The "charge all" button never charges an inactive kindergarten."""
     return _claim(db, Charge.month == month, ACTIVE_CLIENT)
 
 
-def process_many(charge_ids: list[int]) -> None:
-    for charge_id in charge_ids:
-        process_charge(charge_id)
+def process_many(claimed: list[list[int]]) -> None:
+    for charge_ids in claimed:
+        process_bill(charge_ids)
 
 
-def process_charge(charge_id: int) -> None:
-    """Charge one claimed row. Uses its own session (runs in background tasks)."""
+def process_bill(charge_ids: list[int]) -> None:
+    """Charge a bill's claimed rows in order. The first that doesn't go through stops the rest."""
+    for i, charge_id in enumerate(charge_ids):
+        if not process_charge(charge_id):
+            _stop_bill(charge_id, charge_ids[i + 1 :])
+            return
+
+
+def _stop_bill(failed_id: int, waiting_ids: list[int]) -> None:
+    """After a clear decline, the parts that were not tried go back into the declined row: the bill
+    is again one amount, which can be edited or charged (and split) again. When it is unknown
+    whether the charge went through, its row must stay as it was sent, so they only stop."""
+    if not waiting_ids:
+        return
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Charge).where(Charge.id.in_([failed_id, *waiting_ids])).order_by(Charge.part_no).with_for_update()
+        ).all()
+        failed = next(ch for ch in rows if ch.id == failed_id)
+        waiting = [ch for ch in rows if ch.id != failed_id and ch.status == ChargeStatus.PROCESSING]
+        if failed.status == ChargeStatus.FAILED and failed.grow_unique_id is None:
+            joined = [failed, *waiting]
+            produce = sum((ch.produce_amount or Decimal(0) for ch in joined), Decimal(0))
+            goods = sum((ch.goods_amount or Decimal(0) for ch in joined), Decimal(0))
+            _set_amounts(failed, produce or None, goods or None)
+            for ch in waiting:
+                db.delete(ch)
+        else:
+            for ch in waiting:
+                ch.status, ch.error = ChargeStatus.FAILED, STOPPED
+        db.commit()
+
+
+def process_charge(charge_id: int) -> bool:
+    """Charge one claimed row; whether it went through. Uses its own session (runs in background tasks)."""
     with SessionLocal() as db:
         ch = db.get(Charge, charge_id, options=[joinedload(Charge.client)])
         if ch is None or ch.status != ChargeStatus.PROCESSING:
-            return
+            return False
         gateway = get_gateway()
         card_token = ch.client.grow_card_token
         if not card_token:
             _fail(db, ch, "אין כרטיס שמור לגן הזה")
-            return
-        lines = charge_lines(ch)
+            return False
+        bill = [part.id for part in bills.rows_of(db, ch)]
+        lines = charge_lines(ch, bill.index(ch.id) + 1, len(bill))
         if not lines or sum(line.price for line in lines) != ch.amount:
             log.error("Charge %s: parts don't add up to its amount %s", ch.id, ch.amount)
             _fail(db, ch, PARTS_MISMATCH)
-            return
+            return False
         if ch.grow_unique_id is None:
             # Saved before calling Grow, so a crash mid-request leaves it for the retry.
             _assign_unique_id(db, ch)
@@ -175,18 +259,18 @@ def process_charge(charge_id: int) -> None:
             )
         except ChargeFailed as exc:
             if exc.code == DUPLICATE_UNIQUE_ID:
-                _resolve_duplicate(db, ch, card_token)
-                return
+                return _resolve_duplicate(db, ch, card_token)
             # A clear decline: the next attempt is a new request with a new identifier.
             ch.grow_unique_id = None
             _fail(db, ch, str(exc))
-            return
+            return False
         except Exception:
             log.exception("Grow charge failed unexpectedly (charge %s)", charge_id)
             _fail(db, ch, UNKNOWN_OUTCOME)
-            return
+            return False
 
         _mark_charged(db, ch, result)
+        return True
 
 
 def _fail(db: Session, ch: Charge, error: str) -> None:
@@ -204,21 +288,23 @@ def _assign_unique_id(db: Session, ch: Charge) -> None:
     db.commit()
 
 
-def _resolve_duplicate(db: Session, ch: Charge, card_token: str) -> None:
-    """Grow already saw this row's identifier: an earlier attempt reached it. Ask Grow how it ended."""
+def _resolve_duplicate(db: Session, ch: Charge, card_token: str) -> bool:
+    """Grow already saw this row's identifier: an earlier attempt reached it. Ask Grow how it ended.
+    Returns whether it was charged."""
     try:
         found = get_gateway().find_token_charge(card_token, ch.grow_unique_id)
     except Exception:
         log.exception("Looking up an earlier Grow attempt failed (charge %s)", ch.id)
         _fail(db, ch, UNKNOWN_OUTCOME)
-        return
+        return False
     if found is None:
         log.info("Earlier Grow attempt for charge %s did not complete", ch.id)
         ch.grow_unique_id = None
         _fail(db, ch, NOT_FOUND_AFTER_DUPLICATE)
-        return
+        return False
     log.info("Charge %s was already charged in Grow (transaction %s)", ch.id, found.transaction_id)
     _mark_charged(db, ch, found)
+    return True
 
 
 def _mark_charged(db: Session, ch: Charge, result: ChargeResult) -> None:
@@ -268,6 +354,11 @@ def match_charge(db: Session, refs: set[str]) -> Charge | None:
     return None
 
 
+# Matching by contents, one at a time: two parts of a bill can have the same amount, and their
+# invoices, arriving together, must not both go to the same part.
+_match_lock = threading.Lock()
+
+
 def _apply_notice(db: Session, ch: Charge, raw: dict) -> None:
     """The invoice notification that belongs to this charge, if one came: by its identifiers, or,
     when none matches, by what is printed on the invoice.
@@ -294,12 +385,17 @@ def _apply_notice(db: Session, ch: Charge, raw: dict) -> None:
         return
     unmatched = [n for n in notices if n.charge_id is None]
     read_notice_documents(db, unmatched)
-    for notice in unmatched:
-        owner = document_owner(db, notice.document_text)
-        if owner is not None and owner.id == ch.id:
-            log.info("Invoice %s matched to charge %s by its contents", notice.invoice_number, ch.id)
-            _use_notice(ch, notice, raw)
-            return
+    with _match_lock:
+        for notice in unmatched:
+            db.refresh(notice, ["charge_id"])
+            if notice.charge_id is not None:
+                continue
+            owner = document_owner(db, notice.document_text)
+            if owner is not None and owner.id == ch.id:
+                log.info("Invoice %s matched to charge %s by its contents", notice.invoice_number, ch.id)
+                _use_notice(ch, notice, raw)
+                db.commit()
+                return
 
 
 def _use_notice(ch: Charge, notice: GrowInvoiceNotice, raw: dict) -> None:
@@ -325,7 +421,9 @@ def read_notice_documents(db: Session, notices: list[GrowInvoiceNotice]) -> None
         db.commit()
 
 
-_WORD = re.compile(r"\w+")
+# Letters and digits apart: the quantity column can stick to the description ("1דצמבר").
+_WORD = re.compile(r"[^\W\d_]+|\d+")
+_MONEY = re.compile(r"(?<![\d.,])\d[\d,]*\.\d{2}(?!\d)")
 
 
 def _has_number(text: str, value: str) -> bool:
@@ -333,8 +431,13 @@ def _has_number(text: str, value: str) -> bool:
     return re.search(rf"(?<![\d.,]){re.escape(value)}(?![\d])", text) is not None
 
 
+def _total(text: str) -> Decimal | None:
+    """The invoice's total: the largest amount on it (its lines and VAT are never more)."""
+    return max((Decimal(value.replace(",", "")) for value in _MONEY.findall(text)), default=None)
+
+
 def invoice_matches(ch: Charge, text: str | None) -> bool:
-    """Whether an invoice's text is this charge's: the amount, the month (from the description
+    """Whether an invoice's text is this charge's: the total, the month (from the description
     and the lines, "פירות וירקות, <month> <year>"), and the kindergarten's phone or name.
 
     The text is compared as a set of words, because PDF text extraction can turn the order of
@@ -344,7 +447,8 @@ def invoice_matches(ch: Charge, text: str | None) -> bool:
     words = set(_WORD.findall(text))
     if not set(month_label(ch.month).split()) <= words:
         return False
-    if not any(_has_number(text, f"{ch.amount:{fmt}}") for fmt in (".2f", ",.2f")):
+    # Not just any amount on it: a line of one part's invoice may equal the other part's total.
+    if _total(text) != ch.amount:
         return False
     client = ch.client
     if client.phone and _has_number(text.replace("-", ""), client.phone):
@@ -358,7 +462,8 @@ def invoice_matches(ch: Charge, text: str | None) -> bool:
 
 def document_owner(db: Session, text: str | None) -> Charge | None:
     """The one charge still waiting for its invoice that this invoice's text matches. None when
-    no charge, or more than one, matches: an invoice is never given to the wrong kindergarten."""
+    no charge, or charges of different kindergartens, match: an invoice is never given to the wrong
+    one. Between equal charges of the same kindergarten and month, the earliest gets it."""
     if not text:
         return None
     waiting = db.scalars(
@@ -372,11 +477,14 @@ def document_owner(db: Session, text: str | None) -> Charge | None:
                 select(GrowInvoiceNotice.charge_id).where(GrowInvoiceNotice.charge_id.is_not(None))
             ),
         )
+        .order_by(Charge.charged_at, Charge.id)
     ).all()
     matches = [ch for ch in waiting if invoice_matches(ch, text)]
-    if len(matches) > 1:
+    if len({(ch.client_id, ch.month) for ch in matches}) == 1:
+        return matches[0]
+    if matches:
         log.warning("An invoice matches several charges (%s); not attaching it", [ch.id for ch in matches])
-    return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def match_notice_by_contents(notice_id: int) -> None:
@@ -387,16 +495,24 @@ def match_notice_by_contents(notice_id: int) -> None:
         if notice is None or notice.charge_id is not None:
             return
         read_notice_documents(db, [notice])
-        owner = document_owner(db, notice.document_text)
-        if owner is None:
-            log.info("Invoice %s matches no charge waiting for one", notice.invoice_number)
-            return
+        with _match_lock:
+            db.refresh(notice, ["charge_id"])
+            if notice.charge_id is not None:
+                return
+            owner = document_owner(db, notice.document_text)
+            if owner is None:
+                log.info("Invoice %s matches no charge waiting for one", notice.invoice_number)
+                return
+            log.info("Invoice %s matched to charge %s by its contents", notice.invoice_number, owner.id)
+            notice.charge_id = owner.id
+            db.commit()
         attach_invoice(db, owner)
 
 
 def attach_invoice(db: Session, ch: Charge) -> None:
     """Get the invoice from Grow and store it as a PNG. Never fails the charge."""
     ch.invoice_checked_at = _now()
+    arrived = False
     try:
         raw = json.loads(ch.grow_payload or "{}")
         _apply_notice(db, ch, raw)
@@ -405,7 +521,8 @@ def attach_invoice(db: Session, ch: Charge) -> None:
         png = invoices.source_to_png(source)
         invoices.store_invoice(db, ch, png)
         ch.invoice_error = None
-        invoice_arrived(db, ch, png)
+        db.commit()
+        arrived = True
     except InvoiceNotReady:
         ch.grow_payload = dump_raw(raw)
         ch.invoice_error = INVOICE_WAITING
@@ -416,42 +533,78 @@ def attach_invoice(db: Session, ch: Charge) -> None:
         # A parallel attempt (Grow's notification) may have stored it meanwhile.
         ch.invoice_error = None if ch.invoice_image else INVOICE_FAILED
     db.commit()
+    if arrived:
+        invoice_arrived(db, ch)
 
 
-def invoice_arrived(db: Session, ch: Charge, png: bytes) -> None:
-    """What happens by itself once a charge has its invoice: the automatic print and the
-    automatic WhatsApp send, each only if the kindergarten asked for it. Never raises."""
-    auto_print(db, ch, png)
+def invoice_arrived(db: Session, ch: Charge) -> None:
+    """What happens by itself once a bill has the invoices of all its parts: the automatic print and
+    the automatic WhatsApp send, each only if the kindergarten asked for it, and each once per
+    charge, whichever way the invoice arrived (Grow's notification, the retry, the owner's upload).
+    A bill still missing a part or an invoice waits, so its invoices go out together. Call it after
+    the invoice was committed. Never raises."""
     try:
-        whatsapp.auto_send(db, ch)
+        # The lock lets only one of two invoices that arrive together find the bill complete first.
+        rows = bills.rows_of(db, ch, lock=True)
+        if not bills.is_complete(rows):
+            db.commit()
+            return
+        client = rows[0].client
+        to_print = [r for r in rows if client.auto_print and r.printed_at is None]
+        for row in to_print:
+            row.printed_at = _now()  # taken; put back if the print fails
+        to_send = [
+            r for r in rows if client.auto_whatsapp and r.wa_auto_at is None and r.status == ChargeStatus.CHARGED
+        ]
+        for row in to_send:
+            row.wa_auto_at = _now()
+        db.commit()
+        if to_print:
+            _auto_print(db, to_print)
+        if to_send:
+            whatsapp.auto_send(db, to_send)
     except Exception:
-        log.exception("Queueing the automatic WhatsApp send failed (charge %s)", ch.id)
+        log.exception("The automatic print and send failed (charge %s)", ch.id)
+        db.rollback()
 
 
-def auto_print(db: Session, ch: Charge, png: bytes) -> None:
-    """Send the charge's invoice to the business's printer, if the kindergarten asked for its
-    invoices to be printed automatically (clients.auto_print). Once per charge, whichever way the
-    invoice arrived (Grow's notification, the retry, or the owner's upload). The caller commits.
-    A failed send is kept on the row (print_error) and never fails the invoice."""
-    client = ch.client
-    if not client.auto_print or ch.printed_at is not None:
-        return
+def invoice_arrived_by_id(charge_id: int) -> None:
+    """For background tasks."""
+    with SessionLocal() as db:
+        ch = db.get(Charge, charge_id)
+        if ch is not None:
+            invoice_arrived(db, ch)
+
+
+def print_rows(db: Session, rows: list[Charge]) -> None:
+    """Send the rows' invoices to the business's printer as one job. Raises relay.RelayError."""
+    first = rows[0]
+    printer.send_to_printer(
+        [db.get(InvoiceImage, row.id).image for row in rows],
+        filename=f"invoice-{first.month}-{first.id}.pdf",
+        subject=f"חשבונית {first.client.name} {first.month}",
+    )
+
+
+def _auto_print(db: Session, rows: list[Charge]) -> None:
+    """The automatic print (clients.auto_print). A failure is kept on the rows (print_error)."""
+    ids = [row.id for row in rows]
+    error = None
     try:
-        printer.send_to_printer(
-            png,
-            filename=f"invoice-{ch.month}-{ch.id}.pdf",
-            subject=f"חשבונית {client.name} {ch.month}",
-        )
+        print_rows(db, rows)
     except relay.RelayError as exc:
-        log.warning("Automatic print failed (charge %s): %s", ch.id, exc)
-        ch.print_error = f"ההדפסה האוטומטית נכשלה: {exc}"
-        return
+        log.warning("Automatic print failed (charges %s): %s", ids, exc)
+        error = f"ההדפסה האוטומטית נכשלה: {exc}"
     except Exception:
-        log.exception("Automatic print failed unexpectedly (charge %s)", ch.id)
-        ch.print_error = "ההדפסה האוטומטית נכשלה"
-        return
-    ch.printed_at, ch.print_error = _now(), None
-    log.info("Invoice of charge %s sent to the printer automatically", ch.id)
+        log.exception("Automatic print failed unexpectedly (charges %s)", ids)
+        error = "ההדפסה האוטומטית נכשלה"
+    for row in rows:
+        row.print_error = error
+        if error:
+            row.printed_at = None
+    db.commit()
+    if not error:
+        log.info("Invoices of charges %s sent to the printer automatically", ids)
 
 
 def attach_invoice_by_id(charge_id: int) -> None:
@@ -531,10 +684,15 @@ def start_invoice_watcher() -> threading.Event:
 
 
 def recover_interrupted(db: Session) -> None:
-    """Rows left PROCESSING by a crash/restart: we can't know if Grow charged them."""
+    """Rows left PROCESSING by a crash/restart: we can't know if Grow charged those it was asked to."""
     db.execute(
         update(Charge)
         .where(Charge.status == ChargeStatus.PROCESSING)
-        .values(status=ChargeStatus.FAILED, error=UNKNOWN_OUTCOME, failed_at=_now())
+        .values(
+            status=ChargeStatus.FAILED,
+            # The identifier is saved before Grow is called; without one, nothing was sent.
+            error=case((Charge.grow_unique_id.is_(None), NOT_STARTED), else_=UNKNOWN_OUTCOME),
+            failed_at=_now(),
+        )
     )
     db.commit()

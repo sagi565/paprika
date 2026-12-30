@@ -41,6 +41,9 @@ enabling the fingerprint again. Browsers allow passkeys only over HTTPS or on `l
    already included. The row shows what will be charged (their sum) and the VAT inside it, and
    each part goes to Grow as its own invoice line with its VAT type (see **VAT** below). Rows are claimed atomically (`pending/failed → processing`) so
    nothing is charged twice; the page refreshes while the charges run.
+   A bill above `CHARGE_LIMIT` (default ₪3,000, the most the kindergartens' cards take at once) is
+   split into several charges, each with its own invoice (see **Split bills** below). A kindergarten
+   that was already charged can be charged again in the same month with **חיוב נוסף** on its row.
    A charge that fails pops up an alert with the kindergarten and Grow's reason: at the side of
    the screen on a computer, across the top on a phone. It follows a running "charge all" on every
    page, and when the site opens it shows failures from the last 7 days that this device hasn't
@@ -88,6 +91,23 @@ Grow for: `createTransactionWithToken` takes no `invoiceNotifyUrl` in Grow's doc
 The link is turned into a picture: a PDF or image is converted; a web page is searched for its
 PDF, and otherwise printed by headless Chromium. If Grow's invoice never comes, **העלאה** takes
 the owner's own PDF or photo of it.
+
+## Split bills
+
+A bill is one or more rows in `charges` ([backend/app/services/bills.py](backend/app/services/bills.py)):
+`bill_no` tells the month's bills of a kindergarten apart (1 is the regular one, 2 and up were added
+with **חיוב נוסף**), and `part_no` the parts of a bill. Every part is its own Grow transaction with
+its own identifier, invoice line text ("חלק 1 מתוך 2") and invoice. The API returns a bill as one
+line with its `parts`, and an action on it (charge, WhatsApp, print, email) covers all of them.
+
+- The split happens when the charge starts: full charges of ₪3,000 and then the rest.
+- Parts are charged in order, and the first that fails stops the others. After a clear decline
+  what is left becomes one amount again; if nothing was charged it can be edited. A part that went
+  through is never charged again: the row shows **חויב חלקית**, with buttons to charge the rest or
+  give it up.
+- The automatic WhatsApp send and print wait until every part has its invoice, and then go out
+  together: the photos one after the other with one message, and one print job (and one email PDF).
+- An invoice is matched by its total, so a line on one part's invoice is not mistaken for another part.
 
 ## VAT
 

@@ -2,7 +2,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     business_name: str = "פפריקה פירות וירקות"
     # Israel's VAT rate (percent) until the daily check (services/vat.py) has read one.
     vat_percent: Decimal = Decimal("18")
+
+    # The most a kindergarten's card takes in one charge (shekels). A bigger bill is split into
+    # several charges, each with its own invoice.
+    charge_limit: Decimal = Field(default=Decimal("3000"), gt=0)
 
     # Public address of the site (e.g. https://paprika-fruits.netlify.app). Grow redirects
     # customers there and sends its server-to-server notifications to <public_url>/api/grow/...

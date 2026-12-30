@@ -1075,7 +1075,7 @@ textarea {
 }
 
 .billing-grid .grid-row {
-  grid-template-columns: minmax(130px, 1.6fr) 1fr 1fr 1.3fr 0.9fr minmax(230px, auto);
+  grid-template-columns: minmax(130px, 1.2fr) 112px minmax(140px, 1fr) minmax(130px, 1fr) 96px minmax(310px, max-content);
   grid-template-areas: "name phone amount status date actions";
 }
 .row-failed {
@@ -1120,6 +1120,66 @@ textarea {
   height: 100%;
   object-fit: cover;
   object-position: top;
+}
+/* The invoices of a bill that was split: two sheets, one behind the other, and how many. */
+.thumb-stack {
+  position: relative;
+  flex: none;
+  display: flex;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+.thumb-stack .thumb {
+  position: relative;
+  z-index: 1;
+}
+.thumb-stack .thumb + .thumb {
+  z-index: 0;
+  margin-inline-start: -24px;
+  transform: translateY(3px) rotate(-5deg);
+}
+.thumb-stack:hover .thumb {
+  box-shadow: 0 6px 14px rgba(36, 26, 21, 0.16);
+}
+.thumb-count {
+  position: absolute;
+  z-index: 2;
+  top: -7px;
+  inset-inline-start: -7px;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--ink);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+/* One tab per invoice, above the image (Invoices.tsx). */
+.invoice-tabs {
+  display: flex;
+  margin-bottom: 12px;
+}
+.invoice-tabs button {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+.invoice-tabs button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 /* The square icon buttons beside the invoice thumbnail: print, and email. */
 .btn-print-icon {
@@ -1287,6 +1347,65 @@ textarea {
   display: block;
   white-space: nowrap;
 }
+.amount-split .part-ok {
+  color: var(--ok-ink);
+}
+.part-ok svg {
+  vertical-align: -2px;
+}
+.amount-split .part-left {
+  color: var(--bad-ink);
+  font-weight: 600;
+}
+.amount-split .split-note {
+  color: var(--info);
+  font-weight: 500;
+  white-space: normal;
+}
+/* Another charge in the same month: quiet, on every charged row. */
+.add-charge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-start: -6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--paprika-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.add-charge:hover {
+  background: var(--paprika-tint);
+}
+.amount-edit + .wa-warning {
+  margin-top: 16px;
+}
+.add-lead {
+  margin: 0 0 16px;
+  color: var(--ink-2);
+}
+.bill-tag {
+  display: inline-block;
+  margin-inline-start: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--paprika-tint);
+  color: var(--paprika-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+.charge-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .vat-line {
   display: flex;
   flex-wrap: wrap;
@@ -1414,7 +1533,7 @@ textarea {
 .label-short {
   display: none;
 }
-@media (max-width: 1040px) {
+@media (max-width: 1180px) {
   .label-long {
     display: none;
   }
@@ -1428,6 +1547,10 @@ textarea {
   border-radius: var(--r);
   font-size: 14px;
   background: var(--warn-tint);
+}
+.note-info.block {
+  background: var(--info-tint);
+  color: var(--info);
 }
 .note-bad.block {
   background: var(--bad-tint);
@@ -1802,7 +1925,7 @@ html.has-modal body {
 .alert-action {
   margin-inline-start: auto;
 }
-.wa-warning {
+.note.block.wa-warning {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2424,15 +2547,38 @@ label.btn.is-disabled {
   }
 }
 
-/* Tablet: drop the phone column so the invoice actions fit. */
-@media (min-width: 721px) and (max-width: 1040px) {
+/* Tablet: drop the phone column and put the time under the status, so the invoice actions fit. */
+@media (min-width: 721px) and (max-width: 1180px) {
   .billing-grid .grid-row {
-    grid-template-columns: minmax(120px, 1.4fr) 1fr 1.2fr 0.9fr minmax(220px, auto);
-    grid-template-areas: "name amount status date actions";
+    grid-template-columns: minmax(100px, 1.2fr) minmax(130px, 1fr) minmax(110px, 1fr) minmax(290px, max-content);
+    grid-template-areas:
+      "name amount status actions"
+      "name amount date actions";
+    row-gap: 4px;
+  }
+  .billing-grid .c-status {
+    align-self: end;
+  }
+  .billing-grid .c-date {
+    align-self: start;
+  }
+  .billing-grid .grid-head,
+  .billing-grid .row-pending {
+    grid-template-areas: "name amount status actions";
+  }
+  .billing-grid .grid-head .c-status,
+  .billing-grid .row-pending .c-status {
+    align-self: center;
+  }
+  .billing-grid .grid-head .c-date,
+  .billing-grid .row-pending .c-date {
+    display: none;
   }
   .billing-grid .c-phone {
     display: none;
   }
+}
+@media (min-width: 721px) and (max-width: 1040px) {
   .topbar-inner {
     gap: 20px;
   }
@@ -2619,6 +2765,7 @@ label.btn.is-disabled {
   .billing-grid .c-status {
     align-items: flex-end;
     text-align: left;
+    max-width: 200px; /* a long reason wraps instead of squeezing the name */
   }
   .billing-grid .c-date {
     align-self: center;
@@ -2627,10 +2774,54 @@ label.btn.is-disabled {
   .billing-grid .c-actions:empty {
     display: none;
   }
-  .billing-grid .c-actions > .btn {
+  .charge-actions {
     width: 100%;
+  }
+  .charge-actions .btn {
+    flex: 1;
     height: 48px;
     font-size: 16px;
+  }
+  .charge-actions .btn-ghost {
+    flex: none;
+  }
+  /* The amount and "another charge" share a line; what the amount is made of goes under both. */
+  .c-amount {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 12px;
+  }
+  .c-amount .amount-parts:not(.amount-edit) {
+    display: contents;
+  }
+  .c-amount .amount-parts:not(.amount-edit) .amount-split {
+    order: 1;
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 12px;
+  }
+  .c-amount .amount-parts:not(.amount-edit) > .amount {
+    line-height: 40px;
+  }
+  /* The time sits at the end of the amount's line, so what is under the amount has the whole width. */
+  .billing-grid .row-charged .c-amount,
+  .billing-grid .row-sent .c-amount,
+  .billing-grid .row-processing .c-amount {
+    grid-column: 1 / -1;
+  }
+  .billing-grid .row-charged .c-date,
+  .billing-grid .row-sent .c-date,
+  .billing-grid .row-processing .c-date {
+    justify-self: end;
+    align-self: start;
+    line-height: 40px;
+  }
+  .add-charge {
+    min-height: 40px;
+    margin-inline-start: 0;
+    font-size: 14px;
   }
   .invoice-actions {
     width: 100%;
@@ -2754,6 +2945,23 @@ label.btn.is-disabled {
     padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
     border-radius: 0;
   }
+  /* The invoice's actions: sending across the sheet, the others side by side under it. */
+  .modal-wide .modal-foot {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .modal-wide .modal-foot > * {
+    flex: 1;
+    justify-content: center;
+    padding-inline: 8px;
+  }
+  .modal-wide .modal-foot > .btn-whatsapp,
+  .modal-wide .modal-foot > .sent-label,
+  .modal-wide .modal-foot > .sending-label {
+    order: -1;
+    flex-basis: 100%;
+    min-height: 44px;
+  }
 
   .auth {
     min-height: 0;
@@ -2788,5 +2996,54 @@ label.btn.is-disabled {
     position: static;
     width: auto;
     background: var(--surface);
+  }
+}
+
+/* Small phones: a split bill's sheets, print, email and WhatsApp still fit on one line. */
+@media (max-width: 400px) {
+  .invoice-actions {
+    gap: 6px;
+  }
+  .invoice-actions .btn-print-icon {
+    width: 42px;
+  }
+  .invoice-actions .btn:not(.btn-print-icon) {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 15px;
+  }
+  .thumb-stack .thumb + .thumb {
+    margin-inline-start: -30px;
+  }
+}
+@media (max-width: 370px) {
+  .invoice-actions {
+    flex-wrap: wrap;
+  }
+  .charge-actions {
+    gap: 4px;
+  }
+  .charge-actions .btn {
+    padding: 0 8px;
+    font-size: 15px;
+  }
+  /* No room for it between the amount and the time. */
+  .add-charge {
+    order: 2;
+    flex-basis: 100%;
+  }
+}
+/* In a table the parts of a split bill wrap inside their own column. */
+@media (min-width: 721px) {
+  .c-amount .amount-split,
+  .c-amount .amount-split > span {
+    white-space: normal;
+  }
+}
+@media (min-width: 721px) and (max-width: 780px) {
+  .billing-grid .grid-row {
+    grid-template-columns: minmax(84px, 1fr) 125px minmax(96px, 1fr) minmax(286px, max-content);
+    column-gap: 10px;
+    padding-inline: 14px;
   }
 }
