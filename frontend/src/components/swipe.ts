@@ -47,6 +47,13 @@ export function attachSwipe(el: HTMLElement, opts: SwipeOptions): () => void {
   };
 
   const onDown = (e: PointerEvent) => {
+    // A second finger: a pinch, not a swipe. Let go of the element.
+    if (!e.isPrimary && (state === "pending" || state === "dragging")) {
+      velocity = 0;
+      if (state === "dragging") settle(false);
+      else state = "idle";
+      return;
+    }
     if (state !== "idle" || !e.isPrimary || e.button !== 0) return;
     const target = e.target as Element;
     if (target.closest("input, textarea, select, button, a, [data-no-swipe]")) return;

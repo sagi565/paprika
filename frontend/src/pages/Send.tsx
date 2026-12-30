@@ -6,6 +6,7 @@ import { Chevron } from "../components/Chevron";
 import { CheckIcon, WhatsAppIcon } from "../components/icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { toast, toastError } from "../components/toast";
+import { ZoomImage } from "../components/ZoomImage";
 import { formatMoney, formatPhone, formatShortDateTime, monthLabel, whatsappNumber } from "../format";
 import { localPhone, refreshWhatsApp, useWhatsApp } from "../whatsapp";
 
@@ -126,7 +127,7 @@ export function Send() {
 
       {row.has_invoice ? (
         <a className="invoice-frame" href={api.invoiceUrl(row.id)} target="_blank" rel="noreferrer">
-          <img src={api.invoiceUrl(row.id)} alt={`חשבונית ${row.client.name}`} />
+          <ZoomImage src={api.invoiceUrl(row.id)} alt={`חשבונית ${row.client.name}`} />
         </a>
       ) : (
         <p className="empty panel">{row.invoice_error ?? "אין עדיין תמונת חשבונית"}</p>

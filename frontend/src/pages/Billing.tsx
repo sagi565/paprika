@@ -8,6 +8,7 @@ import { Modal } from "../components/Modal";
 import { MonthBoard, type StripCell } from "../components/MonthBoard";
 import { StatusBadge } from "../components/StatusBadge";
 import { toast, toastError } from "../components/toast";
+import { ZoomImage } from "../components/ZoomImage";
 import {
   currentMonth,
   formatMoney,
@@ -834,7 +835,7 @@ function InvoiceThumb({ row, onChanged }: { row: Charge; onChanged: () => void }
             </>
           }
         >
-          <img className="lightbox-img" src={api.invoiceUrl(row.id, row.invoice_key)} alt={`חשבונית ${row.client.name}`} />
+          <ZoomImage src={api.invoiceUrl(row.id, row.invoice_key)} alt={`חשבונית ${row.client.name}`} />
         </Modal>
       )}
     </>

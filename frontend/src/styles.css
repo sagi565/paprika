@@ -1156,12 +1156,24 @@ textarea {
   color: var(--ok-ink);
   white-space: nowrap;
 }
-.lightbox-img {
+/* An image that zooms under two fingers (ZoomImage.tsx); the frame crops it. */
+.zoom-frame {
+  display: block;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  touch-action: pan-y; /* one finger still scrolls; two are ours */
+}
+.zoom-frame.is-zoomed {
+  touch-action: none;
+}
+.zoom-frame img {
   display: block;
   width: 100%;
   height: auto;
+  transform-origin: 0 0;
+}
+.modal-body > .zoom-frame {
   border: 1px solid var(--line);
-  border-radius: var(--r-sm);
 }
 .modal-wide {
   width: min(760px, 100%);
@@ -2149,12 +2161,6 @@ label.btn.is-disabled {
   border-radius: var(--r-lg);
   box-shadow: var(--shadow);
   padding: 10px;
-}
-.invoice-frame img {
-  display: block;
-  width: 100%;
-  height: auto;
-  border-radius: var(--r-sm);
 }
 .send-actions {
   /* Stays on screen while scrolling a tall invoice. */
